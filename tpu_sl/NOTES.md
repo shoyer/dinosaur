@@ -162,3 +162,8 @@ Now: every x shard all-gathers sources and queries along x, interpolates all lon
 - Pole halo: rows beyond a pole are shifted by N/2 longitudes, i.e. come from the opposite x shard. Only the polar segments read them, which gather anyway.
 - Cost [C]: at TL127 with x2, n = 128 and halo 22 is 17% extra longitudes; at x4, 34%. TL255: 9% and 17%.
 - Order of preference on real meshes: y, then z, then x. x sharding also shares the transform's work, so meshes are chosen for the whole model.
+
+## Clean branch claude/sl-pallas-clean
+
+One commit on origin/main (1dd01b8). Tests: CPU 223 passed (pallas, sharding, lagrange_interpolation, semi_lagrangian, matmul, x64); chip 24/24 kernel tests (clean1) and 129/129 lagrange_interpolation + semi_lagrangian (clean2). Timings [M clean1]: TL127 L32 9.00 / SETTLS 5.75 / gradient 24.9 ms; TL63 2.38.
+Memory estimate: besides the 24 bisected kernels, every kernel of 16 planned configurations compiled for v5e (sweep2-4), up to windows of 12 at TL255 L137. The rest of the sweep was cut short by this machine's memory.
