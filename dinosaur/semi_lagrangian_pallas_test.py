@@ -30,6 +30,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+# Tolerance relative to the standard deviation of the (white noise) fields. A
+# float32 longitude is only accurate to about 1e-5 of a grid cell, over which
+# such a field changes by a few standard deviations.
+_TOLERANCE = 1e-4
+
 _TINY = dict(longitude_wavenumbers=11, total_wavenumbers=12)
 
 
@@ -166,7 +171,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
     expected = _reference(interpolate, fields, grid, queries, shift)
     actual = interpolate(fields, grid, queries, 'pallas')
-    np.testing.assert_allclose(actual, expected, atol=2e-3)
+    np.testing.assert_allclose(actual, expected, atol=30 * _TOLERANCE)
 
   @parameterized.parameters(False, True)
   def test_limiter_and_trilinear(self, with_reference):
@@ -193,8 +198,8 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
     expected = _reference(interpolate, fields, grid, queries, 2)
     actual = interpolate(fields, grid, queries, 'pallas')
-    np.testing.assert_allclose(actual[0], expected[0], atol=2e-3)
-    np.testing.assert_allclose(actual[1], expected[1], atol=2e-3)
+    np.testing.assert_allclose(actual[0], expected[0], atol=30 * _TOLERANCE)
+    np.testing.assert_allclose(actual[1], expected[1], atol=30 * _TOLERANCE)
 
   @parameterized.parameters(8, 11)
   def test_midpoint_winds(self, levels):
@@ -220,8 +225,8 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     )
     expected = _reference(matmul, fields, grid, queries, 1)
     actual = interpolate(semi_lagrangian_pallas, fields, grid, queries)
-    np.testing.assert_allclose(actual[0], expected[0], atol=2e-3)
-    np.testing.assert_allclose(actual[1], expected[1], atol=2e-5)
+    np.testing.assert_allclose(actual[0], expected[0], atol=30 * _TOLERANCE)
+    np.testing.assert_allclose(actual[1], expected[1], atol=_TOLERANCE)
 
   def test_channel_chunks(self):
     grid = _grid(64, 32)
