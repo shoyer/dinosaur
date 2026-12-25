@@ -92,3 +92,14 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 ## Training cost (coordinator item 1)
 - [M gr1, commit 2e3b4d3] value+gradient, w2 cubic. Full step TL127 L32: pallas forward + matmul backward **141.6 ms** (forward alone 9.79; 9.4 GiB temp); pure matmul **out of memory** (needs 20.5 GiB of 15.75); Eulerian 10.24 (forward 4.52). TL63: pallas 24.6, matmul 23.0, Eulerian 1.95 (forward 2.34 / 4.19 / 0.95). One 5-channel transport TL127: matmul 46.9, pallas+matmul backward 49.1; with limiter 69.8 / 90.4.
 - **Pallas adjoint kernel [M gr2]**: value+gradient full step w2 cubic TL127 141.6 -> **26.06 ms** (temp 9.4 GiB -> 0.64 GiB, same cotangent norm 18.345), TL63 24.6 -> **6.34**; one 5-channel transport 49.1 -> 12.66, limiter 90.4 -> 19.42. No scatter: a register's queries line up with source registers, so it is `ring_ct += w * ct` with a second ring, and a row is written when it leaves the window. custom_vjp sits around pallas_call, so JAX transposes halos/thinning/clamps itself and the matmul backward + lon_stride plumbing is no longer needed. Gradient tests pass on the chip (4 + 17 subtests). Regression in that version: forward 9.79 -> 10.82 because stencil storage for derivatives pushed 5 channels into 2 calls (being fixed).
+
+## Strong winds (coordinator item 3), winds.py: 3 channels, TL127 L32, 30 min, fields smooth over the poles with known values (std ~1)
+| flow (window 2) | ms | +limiter | rms error mid, pallas / gather | polar rows, pallas / gather |
+|---|---|---|---|---|
+| typical (48 m/s) | 2.26 | 2.59 | 5.3e-4 / 5.3e-4 | 5.4e-4 / 5.4e-4 |
+| jet 100 m/s | 2.18 | 2.48 | 2.1e-5 / 2.1e-5 | 7.8e-5 / 1.9e-6 |
+| straight over both poles 60 m/s | 2.23 | | 5.7e-5 / 5.7e-5 | 1.2e-4 / 7.4e-5 |
+| vertical noise +-1.5 levels per point | 2.25 | | 1.0e-3 / 1.0e-3 | 1.0e-3 / 1.0e-3 |
+| all + horizontal noise (277 m/s) | 3.14 | 4.68 | 1.0e-3 / 1.0e-3 | 1.0e-3 / 1.0e-3 |
+| random anywhere in the window | 3.07 | | | |
+[M wind1]. Worst / typical = 1.4 (1.8 with limiter). Max difference pallas-gather away from the poles 9.4e-6. Polar rows: thinning is visible only where gather is nearly exact (no wind at the pole: gather just copies the field, thinned rows still interpolate, 7.8e-5 rms per step, max 1e-3), below the 5e-4 of a typical step.
