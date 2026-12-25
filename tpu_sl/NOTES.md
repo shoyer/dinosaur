@@ -114,3 +114,20 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 - **How far from the bound** (one 5-channel transport, TL127 L32, w2, 3.33 ms [M gr3]) [C from the rates above]: HBM traffic 65 MB (thinned source rows 31, queries 13, results 21) = 0.08 ms at 819 GB/s. Arithmetic for the cells this design visits (1024 registers x 33 row loops x 65 operations at 3.2/ns) = 0.69 ms; if every register only needed 4x4x4 cells, 0.23 ms. So the transport is ~5x above the arithmetic floor of the design and HBM is irrelevant. Where the rest goes [M profile pl-bat1]: ~1.9 ms outside the kernel (reordering thinned rows' queries, lifting, copies), ~0.6 ms computing stencils in the kernel, and the row loop itself is at the arithmetic peak. So a better inner loop can gain little; less preparation can.
 - [M gr3] unit tests of the adjoint version 20/20 + 17 subtests on the chip; w6 transport forward 9.23, value+gradient 20.94 (compact ring in the adjoint).
 - **Deep grids run out of VMEM** at dfdf8da: L137 at TL127 and TL255 (forward) fail to compile (vertical constants table 61 columns x M=18 registers = 4.5 MB, plus the ring). Dead end [M it4c]: packing the table's columns into lanes (broadcast from a lane) slows every case: transport 3.33 -> 3.56, step 9.78 -> 10.38, w6 9.23 -> 11.53 ms, and L137 still did not fit. Not committed.
+
+## Deep grids, SETTLS, TL255 and the memory planner (item 4)
+
+[M] on the chip, w2 cubic, one step; Eulerian per step of its own (shorter) time step:
+
+| grid, levels | pallas RK2 | pallas SETTLS | matmul RK2 | Eulerian | job |
+|---|---|---|---|---|---|
+| TL127 L32 | 9.64 | 6.27 | - (SETTLS 16.95) | 4.34-4.52 | it4a, fin2 |
+| TL127 L137 | 64.6 | 42.0 | 169.9 | 30.3 | it4d, it4a |
+| TL255 L32 | 53.5 | 36.1 | 262.2 | 32.3 | it4b, it4e |
+| TL255 L137 | 302.2 | - | - | 136.7 | it4e, it4b |
+
+- TL127 L137 value+gradient 175.4 ms, 2.9 GiB temp (it4f). Compile times are long: 111 s (TL127 L137 step), 217 s (TL255 L137), 357 s (gradient, TL127 L137).
+- Deep grids are done in slabs of at most 56 levels with `level_shift + 2` halo levels, in one kernel call per slab. L32 is unchanged.
+- Planning: `_slab_levels` tries slabs of 56, 40, 32, 24, 16 levels; the ring is extended if one channel fits, else compact; if nothing fits, matmul with a warning. The estimate covers the compiler's stack: bound fitted to the smallest `xla_tpu_scoped_vmem_limit_kib` for which 24 kernels compile (AOT for v5e, O/pallas/minmem.py, calib.py); it is 0-7% above the need. The previous estimate was up to 780 registers too low.
+- User option, untested on the chip: a larger `xla_tpu_scoped_vmem_limit_kib` helps the compiler, but the planner does not read it (`_SCRATCH_BYTES` = 16 MiB).
+- Falls back to matmul: vertical windows from about 16-20 cells on deep grids; TL255 L32 with lat window >= 16 and vertical >= 12.
