@@ -80,3 +80,11 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
   Best: 64 copies for the fewest lookups; 16 copies halve or better the table, for up to twice the lookups. Writing the table costs about as many bytes as the 64-copy gather reads (1.1 / 2.7 GB at L32), and the gathered rows must be read again to be weighted.
 - **Comparison**: the v5e kernel takes 3.24 ms for 5 channels, everything included [M]. SparseCore needs 2-4 ms for the gather alone at C=4, before building the table and weighting. The windowed kernel on v6e/7x is untimed; I expect it to be no slower there [guess]. So SparseCore does not look worthwhile for bounded displacements; it would matter only without a window (its cost does not depend on displacement).
 - **Backward**: needs scatter-add. The JAX API has `add=True`, but the compiler refuses it for HBM [C, v6e and 7x: "Scatter with add is only supported into spmem or tile_spmem"], so contributions would have to be sorted into on-chip tiles first.
+
+## State at commit 2e3b4d3 (claude/sl-tpu-pallas)
+- Unit tests of the kernel: 18/18 + 17 subtests on the chip (pl-final1), 27/27 on CPU including 9 sharded ones. Existing SL suites passed on CPU (226 with the new files) at the one-pass version of the kernel; only semi_lagrangian_pallas.py changed after that.
+- [M wave3] 9-day wave, final kernel, ps rms vs matmul at days 1/3/6/9: .0130/.0141/.0271/.1044 hPa (one rounding: .011/.030/.064/.108); mass drift day 9 -3.20e-4 (matmul -3.22e-4).
+- [M pl-final1] one 5-channel transport: matmul w2 TL127 10.22 ms; pallas TL255 L32 19.67 ms.
+- [C AOT] full sharded step with 'pallas', TL127 L32 w2: v5e:2x2 (y4) compiles, 65 s, 66 MiB temp per chip, 191 ppermutes, no all-gather; v5e:2x4 (z2 y4) compiles, 60 s, 54 MiB, 206 ppermutes, 137 all-gathers, 4 all-reduces (whole model; not attributed to parts). Never run on more than one real chip.
+- Not done: longitude halo for x sharding; Pallas backward (reverse mode uses matmul); a second windowed kernel design (only the per-point gather kernel, 294 ms, was compared); SETTLS timing; L137; chip timing of the reverse pass; trimming the three 0.2 ms query reorderings and ln(ps) (0.5 ms).
+- Job caveat: pl-kst1 hit its 590 s limit, so it has no TL63 linear number.
