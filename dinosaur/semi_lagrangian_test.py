@@ -1470,6 +1470,44 @@ class WindowClampTest(parameterized.TestCase):
     )
     self._assert_close(low_g, low_alone, float(jnp.max(fields)))
 
+  def test_clamped_departure_fractions(self):
+    grid = spherical_harmonic.Grid.T21()
+    layers = 8
+    centers = sigma_coordinates.SigmaCoordinates.equidistant(layers).centers
+    lon, sin_lat = grid.nodal_mesh
+    lat = np.arcsin(sin_lat)
+    row = np.abs(np.diff(grid.latitudes)).mean()
+    shape = (layers,) + grid.nodal_shape
+
+    def fractions(lat_cells, levels, points=1.0):
+      """Moves the `points` first longitudes by some cells."""
+      moved = np.arange(shape[1])[:, np.newaxis] < points * shape[1]
+      # Towards the equator, so that no trajectory crosses a pole.
+      new_lat = lat - np.sign(lat) * lat_cells * row * moved
+      sigma = centers[:, np.newaxis, np.newaxis] + levels / layers * moved
+      departure = semi_lagrangian.DeparturePoints(
+          cartesian=semi_lagrangian.lon_lat_to_cartesian(
+              jnp.broadcast_to(lon, shape),
+              jnp.broadcast_to(np.sin(new_lat), shape).astype(jnp.float32),
+          ),
+          sigma=jnp.asarray(np.broadcast_to(sigma, shape), jnp.float32),
+      )
+      return semi_lagrangian.clamped_departure_fractions(
+          departure, grid, centers, max_lat_shift=2, max_vertical_shift=2
+      )
+
+    # The limits are at least 2 and at most 3 cells, by direction.
+    np.testing.assert_array_equal(fractions(0.0, 0.0), (0, 0))
+    np.testing.assert_array_equal(fractions(1.9, 1.9), (0, 0))
+    lat_fraction, vertical_fraction = fractions(3.1, 0.0, points=0.25)
+    np.testing.assert_allclose(lat_fraction, 0.25)
+    self.assertEqual(vertical_fraction, 0)
+    # Queries of the lowest 4 levels end at the last node or beyond it, where
+    # the field is extrapolated: these are not clamped by the window.
+    lat_fraction, vertical_fraction = fractions(0.0, 3.1, points=0.5)
+    self.assertEqual(lat_fraction, 0)
+    np.testing.assert_allclose(vertical_fraction, 0.5 * 4 / layers)
+
   def test_shifts_none_disables_the_clamp(self):
     grid = spherical_harmonic.Grid.T21()
     layers = 8

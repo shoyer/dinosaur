@@ -1224,6 +1224,69 @@ def departure_points_3d(
   return DeparturePoints(cartesian=departure, sigma=sigma_departure)
 
 
+class ClampedFractions(NamedTuple):
+  """Fractions of departure points beyond the interpolation windows.
+
+  Attributes:
+    latitude: fraction of points clamped in latitude.
+    vertical: fraction of points clamped in the vertical.
+  """
+
+  latitude: jax.Array
+  vertical: jax.Array
+
+
+def clamped_departure_fractions(
+    departure: DeparturePoints,
+    grid: spherical_harmonic.Grid,
+    sigma_nodes: Array,
+    *,
+    max_lat_shift: int = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int = DEFAULT_MAX_SHIFT,
+    order: str = 'cubic',
+) -> ClampedFractions:
+  """Diagnoses how often transport moves departure points into its windows.
+
+  `interpolate_3d` clamps the displacement of grid-aligned queries to
+  `max_lat_shift` rows and `max_vertical_shift` levels. Anything but zero here
+  means that the time step is too long, or the windows too small, for the
+  winds. Costs two comparisons per point.
+
+  Args:
+    departure: points from `departure_points_3d`, of shape [layers,
+      longitude_nodes, latitude_nodes].
+    grid: the horizontal grid.
+    sigma_nodes: vertical nodes of the transported fields.
+    max_lat_shift: latitude limit of the transport, in cells.
+    max_vertical_shift: vertical limit of the transport, in cells.
+    order: horizontal interpolation order of the transport.
+
+  Returns:
+    The fraction of points clamped in each direction.
+  """
+  _, sin_lat = cartesian_to_lon_sin_lat(departure.cartesian)
+  sigma = departure.sigma
+  lat = jnp.arctan2(
+      sin_lat, jnp.sqrt(jnp.maximum(1 - jnp.square(sin_lat), 1e-12))
+  )
+  lat_lo, lat_hi = lagrange_interpolation.lat_clamp_bounds(
+      grid, max_lat_shift, order, lat.dtype
+  )
+  nodes = jnp.asarray(sigma_nodes, sigma.dtype)
+  sigma_lo, sigma_hi = (
+      bound[:, jnp.newaxis, jnp.newaxis]
+      for bound in lagrange_interpolation.level_clamp_bounds(
+          nodes, sigma.shape[0], max_vertical_shift, sigma.dtype
+      )
+  )
+  # Points beyond the first and last nodes are extrapolated, not clamped.
+  sigma = jnp.clip(sigma, nodes[0], nodes[-1])
+  return ClampedFractions(
+      latitude=((lat < lat_lo) | (lat > lat_hi)).mean(),
+      vertical=((sigma < sigma_lo) | (sigma > sigma_hi)).mean(),
+  )
+
+
 #  =============================================================================
 #  Transport.
 #  =============================================================================
