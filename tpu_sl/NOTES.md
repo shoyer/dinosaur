@@ -219,3 +219,69 @@ Values: gathers bit-identical to jnp.take; transports match the unwindowed metho
 - Forward+gradient of the jnp.take transport: 73.2 ms with those flags, 88.7 without; kernel 9.91 at w2, 17.3 at w6. method='gather': 877. Gradients agree with method='gather' (field: 3e-3 of 96), except d/d sin_lat, max difference 2.1e3 of 3.1e4, rms 8: probably my plain arcsin next to the poles, not looked into.
 
 **Conclusion**: not worth it at w2 (2.4x slower forward, no usable gradient). It wins only over windows of about 5 and more [interpolated between w2 and w6], forward only. Best case if the table were written at HBM speed (0.35 ms) and everything else stayed: ~4 ms [estimate], still behind w2. Not tried: a Pallas kernel for the table, 7x, bf16.
+
+## Other kernels: Eulerian step on TPU, SL on GPU (25 Dec; scripts in O/ex, jobs g1-g9)
+
+Versions: T4 = JAX 0.11.1; TPU compile-only estimates [E] and the morning's v5e profile [M] = JAX 0.11.2, libtpu 0.0.50. No TPU was available for this part: nothing below about TPU variants is measured.
+
+**SL on GPU (T4), TL127 L32, cubic, RK2, 1 tracer [M]**, medians of 9, old and new code alternating (g7):
+| | main | branch claude/pallas-explore |
+|---|---|---|
+| step, forward | 41.4, 41.8 ms | 35.3, 34.8 |
+| step, value+gradient | 230.5, 230.2 | 131.2, 133.5 |
+| step, temporary memory forward / gradient | 238 / 4686 MiB | 235 / 1321 |
+| step, compile time forward / gradient | 22, 20 / 42, 42 s | 31, 32 / 52, 52 |
+| one transport, 5 channels, forward / value+gradient | 12.1 / 103 | 8.5 / 54.6 |
+| Eulerian step, forward / value+gradient (same card) | 35.5 / 68.7 | |
+Change: no scan over the levels, unrolled binary search, hand-written adjoint with one scatter per level (no limiter, no trilinear output, not on TPU). Other adjoints, one transport value+grad / compile / memory: one scatter of 64 points 51.7-56.0 ms / 13-14 s / 360-865 MiB; block gather + autodiff 53.0 / 3.9 s / 749 MiB but forward 18.6 ms (step 54 / 160 ms).
+Accuracy, transport alone against float64 (CPU, TL63 L16): identical for old and new to the digits given: value 2.7e-7, d/dfield 5.0e-6, d/dlon 2.3e-6, d/dsinlat 6.2e-5, d/dsigma 7.5e-7 (rms). The 5e-3 difference in divergence between variants on the T4 was rounding: float32 main is itself 2.6e-2 from float64 after one step, new code the same; new differs from main by 3e-4 to 8e-4 there.
+Profile of main (g4): forward 34.9 ms busy: transport 16.6 (48%), spherical transforms 8.2 (24%), explicit 2.2, copies 2.4; value+gradient 229: transport 150 (66%), unattributed 29, transforms 19.
+T4 clocks: the card is held at its power limit (throttle reason 0x4), 585-900 MHz under load. Same script and tree as optgpu/n1: Eulerian 34.3 ms here, 26.35 there; RK2 39.6 / 38.1. The Eulerian/SL ratio on a T4 therefore depends on the card.
+Pallas: Triton backend refuses the T4 ("only enabled for Ampere GPUs"), Mosaic GPU too. L4: 503, later "precondition failed"; A100: 503.
+
+**Float32 gradients depend on the JAX version (cause found).** With JAX 0.11.1 (T4) and 0.11.2 (CPU), float32 gradients of a step in the default units are wrong (relative errors up to 1e2, Eulerian and SL, main too); with JAX 0.12.2 (CPU) they are <=5e-4. Cause: up to 0.11.2 the derivative of x/y is -x*y**-2. In DEFAULT_SCALE and NEURALGCM_V1_SCALE 1000 hPa is 3e19, so y**-2 = 1e-39 underflows to 0 in float32 and the derivative with respect to pressure is lost. JAX 0.12.2 computes -(x/y)/y. This is not specific to 0.11: the coordinator found the old rule in every release checked from 0.4.30 to 0.12.0.1; it is fixed in 0.12.1 (jax-ml/jax#37909). `a*p**-1` and `a*jnp.reciprocal(p)` still underflow on 0.12.2. ATMOSPHERIC_SCALE (1000 hPa = 5.8) is fine on 0.11.2: <=4e-4. Scripts scratchpad/tt/ga/{bis,bis2,dv}.py, scratchpad/gradacc/h.py; T4 job h8.
+
+**Eulerian step on TPU v5e, TL127 L32 [E]** (ms, XLA's estimate; default step 4.53 estimated, 4.31 measured): forward real 4.53, fast 3.96, fast+merged kinetic/geopotential 3.78, fast 3-pass 2.74, 3-pass+merged 2.61; value+gradient 12.26 / 11.09 / 10.77 / 3-pass 8.67.
+Slower than fast by estimate: radix-2 5.24, fold 4.29, radix-2+fold 5.57, all fields concatenated 5.27.
+Pallas transform kernels (ex/sht.py): several fields as separate arguments, radix-2 Fourier, one Legendre product per m for all fields, triangle padding avoided, 6-pass; `inverse` is the transpose of `forward`. Compile for v5e; values never checked, never run. Estimated cost of the rest of the step around ideal zero-cost kernels, by modal layout: K,m,l 4.54; l,K,m 2.81; K,l,m 3.17; m,K,l 4.23. Against 3.78 for the best plain-JAX step, that leaves 0.97 ms for 45 transforms = 21 us each, and 10 us each if 0.5 ms is to be saved; the matmuls alone need ~16 us at peak [C]. The estimates of the rest may be pessimistic about HBM traffic.
+Ready for a chip: ex/k1.json (parts for shtchip.py, tchip.py, errstep.py, prof.py).
+
+## GPU gather with the limiter (25 Dec, branch claude/pallas-explore dfdf63e; jobs h1-h10, scripts O/ex/{lb2,stepb,split,lchk,gd}.py)
+
+Replaces b87838f above (custom_vjp, unlimited only). T4, JAX 0.11.1, TL127 L32, cubic, RK2, 5 tracers; main and branch compiled first, then timed in turn in one process [M]:
+| case | main step / value+grad ms | branch | temp memory grad, MiB | compile step / grad, s |
+|---|---|---|---|---|
+| monotone_tracers | 50.9 / 352.8 | 45.9 / 162.8 | 7621 -> 1398 | 23.9, 47.9 -> 24.4, 43.4 |
+| unlimited | 48.7 / 318.2 | 45.4 / 163.3 | 6221 -> 1378 | 19.4, 42.3 -> 23.7, 41.3 |
+| monotone_tracers + monotone_dynamics | 61.6 / 426.8 | 56.3 / 206.6 | 10498 -> 2669 | 21.3, 53.1 -> 26.5, 47.6 |
+One transport of 9 channels, forward / value+grad ms: limiter on 5 channels 14.4 / 212 -> 13.3 / 64.5; none 11.1 / 176 -> 10.3 / 55.4; all 13.2 / 236 -> 12.4 / 66.7.
+Split of b87838f's compile time (5 channels, forward / grad; main 1.4-1.9 / 3.6-4.0 s): unrolled search alone 2.5 / 6.4 s and 10.2 / 102.5 ms; no scan alone 2.2 / 11.5 s and 10.2 / 98.5 ms; both 3.6 / 12.0 s and 8.3 / 96 ms.
+Linear part of the JVP, value+grad with limiter: scan over levels 64 ms; unrolled levels 76; weights one direction at a time 81; one gather of 4-level windows 98 (3.0 GB).
+Search: comparing with all nodes compiles as fast as main but 136 latitudes cost 1.2 ms per transport on the T4 and 157 ms on CPU (binary search 16, unrolled 5).
+Accuracy, TL63 L16, CPU, JAX 0.12.2: values, vjp and jvp have the errors of main against float64 (7 combinations of limiter, reference shift, trilinear, linear orders; limiter active on up to 32% of the values). Whole step with monotone_dynamics: float64 branch = float64 main to 1e-14 once ties are broken; with ties (zonally uniform fields) autodiff averages the tied corners and the branch takes the first.
+TPU: compiles for v5e, not run; estimate for method='gather', TL63 9 channels, value+grad 160 -> 92 ms [E].
+Pitfall: a custom_jvp rule must not close over traced arrays (level nodes, clamp bounds): fails under scan, jit of grad.
+T4 test suites (semi_lagrangian, lagrange_interpolation, primitive_equations -k SemiLagrangian): 8 failures, the same 8 on main: 4 bf16 dot on GPU not supported (backend='tpu' cases), 1 TPU memory bound, 3 tolerance checks in primitive_equations.
+Profile of value+grad after the change (monotone_tracers, 5 tracers, 174 ms, job h13, command buffers off so that ops are visible): transport 105 ms, spherical transforms 29, wind gather at midpoints 10, explicit terms 9, other transport 7.
+
+### Batching the GPU gather (25 Dec, claude/pallas-explore b2193ce; jobs i1-i10; scripts O/ex/{vb,vb2,vp,veq}.py)
+
+T4, JAX 0.11.1, monotone_tracers, 5 tracers. Under vmap the custom JVP keeps its program: one scatter per level with the member as an extra index component, the same 3 loops, no sort; with shared departure points the indices are computed once. No batching rule needed.
+Per member, 4 members, full RK2 step [M]: TL127 branch: forward 43.1 (1 member) / 43.9 (vmap); value+grad 158 / vmap(grad) 161 / grad(vmap) 162 ms; 1.36-1.39 GB. TL63 value+grad: branch 36.0 / 36.3 / 36.7 ms, main 83.8 / 83.4 / 83.8 ms; lax.map branch 37.0 and grad(lax.map) 46.0 ms, main 89.8 and 143.7.
+Pitfall when timing: the T4 is power capped, so a short call runs at a higher clock than a 4 times longer one. Compare 4 single calls in a row with one batched call: TL63 step forward 9.00 / 9.06 ms, TL127 transport forward 13.8 / 12.9.
+JAX's searchsorted(method='scan_unrolled') looks up the same middle node for all queries; XLA constant-folds that gather for seconds (batched TL127 transport compiled in 5.4 s, main 1.7). An own unrolled search whose first index is a scalar: 1.8 s, same speed on T4, 2x faster on CPU.
+Batched = member by member gradients to 2e-3 with JAX 0.12.2; with 0.11 the surface pressure gradient differs by O(10) between vmap and lax.map (the division problem above).
+Final before/after with that search (job i10, TL127 step, one member): monotone_tracers step 49.0 -> 43.8 ms (compile 23.2 -> 20.5 s), value+grad 351 -> 158 ms (45.7 -> 42.7 s); unlimited 45.5 -> 41.5 (20.8 -> 22.0 s), 315 -> 153 (42.6 -> 40.3 s). The forward compile excess in the table above is gone.
+
+## Derivatives, batches and 2-D interpolation with the Pallas kernel (Dec 25)
+
+- The kernels (interpolation, tangent, adjoint) are a JAX primitive with rules for JVPs, transposes and vmap. Higher derivatives are sums of calls with derivatives of the weights. All first and second derivatives (forward over forward, forward over reverse, reverse over forward, reverse over reverse) match gathers on CPU with JAX 0.12.2.
+- v5e compile (JAX 0.11.2, TL127 L32, 5 channels): the JVP needs 135 MiB; with gathers it needed 3949 MiB.
+- `jnp.pad(mode='edge')` by zero elements is not free: its transpose cost about 0.8 Mcycles of the 3-D gradient's reshuffling (6.4 -> 5.6) and most of the 2-D gradient's.
+- 2-D, one field, TL127, v5e (JAX 0.11.2): 0.115 ms (matmul 0.175), value+gradient 0.23 (0.235). 32 levels: 1.35 (5.44), 3.2 (37.7).
+- Slicing each latitude band separately costs 0.4 Mcycles for one 2-D field; one row gather per array costs 0.09.
+
+## Smooth limiters (1-D prototype, Dec 25)
+
+- `linear + d / (1 + (d / gap)^p)^(1/p)`, with d = cubic - linear and gap the distance from the linear value to the bound, never leaves the bounds and is smooth in d. With p = 8, 500 steps of a Gaussian have 2.5% more error than with the hard limiter; p = 2 has 37% more.
+- Learning winds through limited rollouts from 64 random initial fields: after 10 steps all variants recover the winds (63-64 of 64), after 60 steps 24-26 of 64, whatever the limiter. No benefit over the hard limiter there.
