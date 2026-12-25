@@ -178,4 +178,4 @@ Queries in one transpose and results by the permutation matmul, TL127 L32 w2: va
 - The Pallas interpreter hangs in tracing on JAX 0.6.2 (Python 3.10); 0.7.2, 0.8.3, 0.9.2 and 0.10.2 run the same three tests in 29-39 s. The interpreter tests are skipped below 0.7.
 - Test time alone on a CPU with 4 cores: kernel file 794 -> 128-139 s, sharding file 890 -> 98-104 s. It is all compile time (a run takes 0.1 s), so what counts is the number of distinct kernels; `jax_disable_most_optimizations` saves only 10-30%. Skipped on Python 3.10: 3 s and 2 s.
 - 11 bugs planted in the kernel, the slabs, the halos and the adjoint were all caught by the smaller suite (O/pallas/mutate.py).
-- Chip: 21 passed, 1 skipped (a test of other platforms); step 8.98 ms (clean3).
+- Chip: 21 passed, 1 skipped (a test of other platforms); step 8.98 ms (clean3). The committed tree 4cf40ce: clean4.
