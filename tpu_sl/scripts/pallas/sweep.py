@@ -4,7 +4,7 @@ import aot,jax,jax.numpy as jnp,numpy as np; from unittest import mock
 from dinosaur import semi_lagrangian as sl, spherical_harmonic as sh, semi_lagrangian_pallas as sp
 PLAN='plan' in sys.argv; orig=sp._call_kernel; rec=[]
 def fake(inputs,layout,interpret,out_ct=None):
-  rec.append((jax.tree.map(lambda x:(x.shape,x.dtype),(inputs,out_ct)),layout,out_ct is not None))
+  rec.append((jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape,x.dtype,sharding=aot.sh),(inputs,out_ct)),layout,out_ct is not None))
   if out_ct is None: return jnp.zeros((inputs[2].shape[0],sum(s.channels for s in layout.sources)*layout.lift.registers*8,128),jnp.float32)
   return tuple(jnp.zeros(x.shape,jnp.float32) for x in (*inputs[0],*inputs[1]))
 def key(r):
@@ -28,7 +28,7 @@ def case(GN,L,C,S,Sz,order='cubic',vo='cubic',lim=None,ref=False,wind=False):
       d=('A' if adj else 'F')+('c' if layout.compact else 'e')+f'{sum(s.channels for s in layout.sources)}ch M{layout.lift.m}P{layout.lift.p}'
       if PLAN: out.append(d); continue
       if k not in done:
-        t=time.time(); isl=lambda x: isinstance(x,tuple) and len(x)==2 and isinstance(x[0],tuple); (inp,ct)=jax.tree.map(lambda x: jax.ShapeDtypeStruct(*x,sharding=aot.sh),shapes,is_leaf=isl)
+        t=time.time(); inp,ct=shapes
         try: jax.jit(lambda i,c: orig(i,layout,False,c)).lower(inp,ct).compile(); done[k]=f'ok {time.time()-t:.0f}s'
         except Exception as e: done[k]='FAIL '+type(e).__name__+' '+str(e)[:90].replace('\n',' ')
       out.append(d+':'+done[k])
