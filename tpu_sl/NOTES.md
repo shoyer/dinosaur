@@ -36,3 +36,4 @@ Labels: [M job] measured on the v5e, [X] XLA's compile-time cycle estimate (not 
 - VMEM scratch per kernel is limited to 16 MiB by default (xla_tpu_scoped_vmem_limit): bounds rows*channels*M*(P+2*S_lon+3).
 - pallas_call(interpret=True) runs the kernel on CPU, incl. rolls and dynamic loops: usable for unit tests.
 - [ ] TODO at the end (coordinator, for the owner): half-page SparseCore design note (4x4x4 rows vs 4-lon rows; bytes, lookups, build cost, adjoint scatter-add, v6e/7x), plus AOT compile check for v6e/7x if cheap.
+- streamed kernel with queries transposed outside the scan: no gain, 22.10 / 15.65 ms [M mm-str2]; reverted (dead end; the layouts XLA picks aren't fixed this way).
