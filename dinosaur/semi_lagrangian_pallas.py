@@ -30,15 +30,17 @@ whole register, `(m + dk, p + di)`. Shifting never moves data between lanes,
 except when a shifted `p` or `m` leaves its range and the register wraps
 around by one lane or sublane. The lane wraps are slow, so they are done once
 per source row, into columns `p` that extend `_max_lon_shift` cells to either
-side; the sublane wraps are cheap and done on the fly.
+side; the sublane wraps are cheap and done on the fly. If these columns don't
+fit in the scratch memory (large windows), the lane wraps are done on the fly.
 
-Stencils. The kernel gets the queries and computes their stencils itself, with the
-functions 'matmul' uses, from tables of the constants of the cells in each row's
-and level's window.
+Stencils. The kernel gets the queries and computes their stencils itself, with
+the functions 'matmul' uses, from tables of the constants of the cells in each
+row's and level's window.
 
 Adaptive windows. A register's queries depart from nearby cells. The kernel only
-loops over the cells between the first and last one they reach along each axis, so its cost follows the displacements that occur and not the size of
-the window, which merely limits them.
+loops over the cells between the first and last one they reach along each axis,
+so its cost follows the displacements that occur and not the size of the window,
+which merely limits them.
 
 Polar rows. The displacement in longitude cells is unbounded towards the poles,
 so arrival rows near a pole are interpolated from thinned fields, of which only
@@ -50,9 +52,12 @@ Zonal displacements are clamped to `_max_lon_shift` (kept) nodes, which the
 other methods don't do; this is at least the distance to which they clamp
 meridional displacements.
 
-Reverse-mode derivatives are those of the 'matmul' implementation, which for this
-purpose interpolates from the same thinned rows and clamps the longitudes like the
-kernel: up to rounding it computes the same function (`_matmul_arguments`).
+Derivatives. The kernel has a hand-written adjoint. Because sources and queries
+line up by whole registers, it needs no scatter: every register of cotangents is
+multiplied by weights and added to registers of a second ring, from which each
+source row is written when it leaves the window. The rest (thinning, halos,
+clamping) is differentiated by JAX. The vertical nodes and the bound reference
+of the limiter are taken as constant.
 Forward-mode differentiation is not supported.
 """
 
@@ -93,8 +98,10 @@ _SCRATCH_BYTES = 14 * 2**20
 # Number of registers of queries for which stencils are computed at a time.
 _BATCH = 16
 
-# Registers to store a stencil: first position, cell and up to 4 weights.
+# Registers to store a stencil: first position, cell and up to 4 weights. The
+# adjoint kernel also stores up to 4 derivatives.
 _STENCIL_REGISTERS = 6
+_ADJOINT_STENCIL_REGISTERS = 10
 
 # The numbers of longitude columns the innermost loop is unrolled for.
 _COLUMN_COUNTS = (4, 5, 6, 8, 12)
@@ -114,20 +121,13 @@ class _Source:
 
   values: jax.Array
   nodes: jax.Array
-  order: Literal['linear', 'cubic']
+  order: Literal["linear", "cubic"]
   limited_start: int
   reference: jax.Array | None = None
 
   @property
   def num_channels(self) -> int:
     return self.values.shape[0]
-
-  def channels(self, start: int, stop: int) -> _Source:
-    return dataclasses.replace(
-        self,
-        values=self.values[start:stop],
-        limited_start=min(max(self.limited_start - start, 0), stop - start),
-    )
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -164,12 +164,12 @@ class _Queries(NamedTuple):
 
 
 def _stencil_size(order: str) -> int:
-  return 2 if order == 'linear' else 4
+  return 2 if order == "linear" else 4
 
 
 def _below(order: str) -> int:
   """Number of stencil nodes below the bracketing cell."""
-  return 0 if order == 'linear' else 1
+  return 0 if order == "linear" else 1
 
 
 def _round_up(x: int, multiple: int) -> int:
@@ -257,22 +257,23 @@ def _num_level_columns(source: _Source, shift: int) -> int:
 
 def _cell_column(order: str) -> int:
   """Column of the cell number in the tables of `lagrange_interpolation`."""
-  return 2 if order == 'linear' else 8
+  return 2 if order == "linear" else 8
 
 
 def _num_constants(order: str, *, vertical: bool = False) -> int:
   """Number of constants per cell in the tables of `lagrange_interpolation`."""
-  return 3 if order == 'linear' else 9 + 2 * vertical
+  return 3 if order == "linear" else 9 + 2 * vertical
 
 
 def _unpack_window(columns: Sequence[jax.Array], width: int):
-  """`CellWindow` with `width` constants per cell from the columns of a table."""
+  """`CellWindow` with `width` constants per cell, from columns of a table."""
   num_cells = (len(columns) + 1) // (width + 1)
   constants = columns[num_cells - 1 :]
   return lagrange_interpolation.CellWindow(
       edges=tuple(columns[: num_cells - 1]),
       constants=tuple(
-          tuple(constants[n * width : (n + 1) * width]) for n in range(num_cells)
+          tuple(constants[n * width : (n + 1) * width])
+          for n in range(num_cells)
       ),
   )
 
@@ -318,12 +319,10 @@ class _Lift:
     middle = x.shape[1:-1]
     n = len(middle)
     pad = self.m * _SUBLANES - x.shape[0]
-    x = jnp.pad(x, [(0, pad)] + [(0, 0)] * (n + 1), mode='edge')
+    x = jnp.pad(x, [(0, pad)] + [(0, 0)] * (n + 1), mode="edge")
     x = x.reshape((_SUBLANES, self.m) + middle + (self.lanes, self.p))
     x = x.transpose(*range(2, n + 2), 1, n + 3, 0, n + 2)
-    x = jnp.pad(
-        x, [(0, 0)] * (n + 3) + [(0, _LANES - self.lanes)], mode='edge'
-    )
+    x = jnp.pad(x, [(0, 0)] * (n + 3) + [(0, _LANES - self.lanes)], mode="edge")
     return x.reshape(middle + (self.registers * _SUBLANES, _LANES))
 
   def inverse(self, x: jax.Array) -> jax.Array:
@@ -360,6 +359,15 @@ class _KernelSource:
   table_columns: int
   order: str
 
+  def slice_channels(self, start: int, stop: int) -> _KernelSource:
+    limited_start = min(max(self.limited_start - start, 0), stop - start)
+    return dataclasses.replace(
+        self,
+        channels=stop - start,
+        limited_start=limited_start,
+        has_reference=self.has_reference and limited_start < stop - start,
+    )
+
 
 @dataclasses.dataclass(frozen=True)
 class _Segment:
@@ -382,6 +390,9 @@ class _KernelLayout:
     level_shift: vertical window half-width.
     lon_shift: displacement limit in longitude cells.
     segments: the arrival rows, by thinning of their sources.
+    compact: whether the ring has the source rows as they are, to be rotated
+      when they are used, or extended by columns that are rotated copies. The
+      latter is faster, but takes far more memory.
   """
 
   lift: _Lift
@@ -391,6 +402,7 @@ class _KernelLayout:
   level_shift: int
   lon_shift: int
   segments: tuple[_Segment, ...]
+  compact: bool = False
 
   @property
   def segment_steps(self) -> tuple[int, ...]:
@@ -401,12 +413,20 @@ class _KernelLayout:
     )
 
   @property
+  def num_steps(self) -> int:
+    return self.segments[-1].stop + len(self.segments) * (self.window_rows - 1)
+
+  @property
   def first_column(self) -> int:
+    if self.compact:
+      return 0
     return -self.lon_shift - _below(self.order)
 
   @property
   def num_columns(self) -> int:
-    """Longitude columns of an extended source row."""
+    """Longitude columns of a source row in the ring."""
+    if self.compact:
+      return self.lift.p
     return self.lift.p + self.window_columns - 1
 
   @property
@@ -435,14 +455,40 @@ class _KernelLayout:
   @property
   def column_counts(self) -> tuple[int, ...]:
     low, high = _stencil_size(self.order), self.window_columns
-    return tuple(sorted({min(max(n, low), high) for n in _COLUMN_COUNTS} | {high}))
+    return tuple(
+        sorted({min(max(n, low), high) for n in _COLUMN_COUNTS} | {high})
+    )
 
   def ring_registers(self, channels: int) -> int:
     return self.ring_rows * channels * self.ring_levels * self.num_columns
 
 
+class _Position(NamedTuple):
+  """What the queries of a register reach.
+
+  Attributes:
+    row: first row, in the ring.
+    num_lat: number of rows.
+    level: first level, relative to the sublane's register `m = 0`.
+    num_level: number of levels.
+    column: first column.
+    case: index in `column_counts` of the number of columns.
+  """
+
+  row: jax.Array
+  num_lat: jax.Array
+  level: jax.Array
+  num_level: jax.Array
+  column: jax.Array
+  case: jax.Array
+
+
 def _load(ref, register):
   return ref[pl.ds(register * _SUBLANES, _SUBLANES), :]
+
+
+def _store(ref, register, value):
+  ref[pl.ds(register * _SUBLANES, _SUBLANES), :] = value
 
 
 def _shift_lanes(y: jax.Array, shift: int, lanes: int) -> jax.Array:
@@ -459,18 +505,33 @@ def _shift_lanes(y: jax.Array, shift: int, lanes: int) -> jax.Array:
   return jnp.where(inside, rolled, wrapped)
 
 
-def _make_kernel(layout: _KernelLayout):
-  """Returns the kernel body.
+def _rotate_lanes(y: jax.Array, shift: jax.Array, lanes: int) -> jax.Array:
+  """As `_shift_lanes`, for a traced shift from 0 to `lanes`."""
+  rolled = pltpu.roll(y, (_LANES - shift) & (_LANES - 1), 1)
+  if lanes == _LANES:
+    return rolled
+  wrapped = pltpu.roll(y, (lanes - shift) & (_LANES - 1), 1)
+  lane = lax.broadcasted_iota(jnp.int32, _REGISTER, 1)
+  return jnp.where(lane < lanes - shift, rolled, wrapped)
 
-  The grid is one axis of steps, each of which puts one source row into the ring.
-  The source rows of a segment are those of the windows of its arrival rows, in
+
+def _make_kernels(layout: _KernelLayout):
+  """Returns the bodies of the kernel and of its adjoint.
+
+  The grid is one axis of steps, each of which puts one source row into the
+  ring. The source rows of a segment are those of the windows of its arrival rows, in
   order. From step `window_rows - 1` of the segment on, a step then interpolates
   one arrival row, whose window is complete by then.
+
+  The adjoint kernel does the same steps. It has a second ring, for the
+  cotangents of the source rows, to which every arrival row adds its part. A row
+  is complete, and written, when it leaves the window.
   """
   lift, order = layout.lift, layout.order
   num_m, num_p = lift.m, lift.p
   size = _stencil_size(order)
   first_column, num_columns = layout.first_column, layout.num_columns
+  last_window = layout.window_columns - layout.lon_shift - _below(order)
   counts = layout.column_counts
   sources = layout.sources
   offsets = [sum(s.channels for s in sources[:g]) for g in range(len(sources))]
@@ -508,120 +569,288 @@ def _make_kernel(layout: _KernelLayout):
 
     lax.fori_loop(0, count, body, 0)
 
-  def interpolate_source(
-      g, reference, ring, out, scratch, v, m0, p0, arrival, lats, levels, lon0, case
-  ):
+  def closest(value, count, other, other_count, choose):
+    """Combined extremum, and the number of points where it is attained."""
+    result = choose(value, other)
+    count = jnp.where(value == result, count, 0.0) + jnp.where(
+        other == result, other_count, 0.0
+    )
+    return result, count
+
+  def interpolate(g, refs, v, position, num_lon, channels, count_ties=False):
+    """Interpolates a register of queries in some channels of a source.
+
+    Returns:
+      Per channel `(value,)`, or `(value, lower, upper)` if it is limited, with
+      the number of points that attain either bound added if `count_ties`; then
+      the bound reference at the departure level, and its derivative.
+    """
+    ring, reference, scratch = refs
     source = sources[g]
-    channels = range(source.channels)
-    limited = [c >= source.limited_start for c in channels]
-    any_limited = any(limited)
-    lon_w, lat_w, level_w, lon_c, lat_c, level_c = scratch
-    lat0, num_lat = lats
-    level0, num_level = levels
-    # Range of the sublane shifts `(m0 + level offset) // M`.
-    reach = layout.level_shift + _stencil_size(source.order) + 1
-    low, high = -((reach + num_m - 1) // num_m), (num_m - 1 + reach) // num_m
+    limited = {c: c >= source.limited_start for c in channels}
+    any_limited = any(limited.values())
+    lon_w, lat_w, level_w, lon_c, lat_c, level_c = scratch[:6]
     zero = jnp.zeros(_REGISTER, jnp.float32)
     inf = jnp.full(_REGISTER, jnp.inf, jnp.float32)
+    bounds = (inf, -inf) + ((zero, zero) if count_ties else ())
+    initial = tuple(
+        (zero,) + bounds if limited[c] else (zero,) for c in channels
+    ) + ((zero, zero),)
 
-    def initial():
+    def update_bounds(old, new, inside):
+      """Includes the bounds `new` where `inside`."""
+      if not count_ties:
+        return (
+            jnp.where(inside, jnp.minimum(old[0], new[0]), old[0]),
+            jnp.where(inside, jnp.maximum(old[1], new[1]), old[1]),
+        )
+      lo, num_lo = closest(old[0], old[2], new[0], new[2], jnp.minimum)
+      hi, num_hi = closest(old[1], old[3], new[1], new[3], jnp.maximum)
       return tuple(
-          (zero, inf, -inf) if limited[c] else (zero,) for c in channels
-      ) + (zero,)  # The bound reference at the departure level.
+          jnp.where(inside, x, y) for x, y in zip((lo, hi, num_lo, num_hi), old)
+      )
+
+    def level_body(iz, acc):
+      slot, there, back = source_level(source, position, iz)
+      w_lon = [there(_load(lon_w, n)) for n in range(num_lon)]
+      if any_limited:
+        c_lon = [there(_load(lon_c, n)) > 0 for n in range(num_lon)]
+
+      def row_body(ir, inner):
+        w = there(_load(lat_w, ir))
+        if any_limited:
+          c_row = there(_load(lat_c, ir)) > 0
+        result = []
+        for i, c in enumerate(channels):
+          base = source_register(g, position, ir, c, slot)
+          ys = [load_column(ring, base, n, position) for n in range(num_lon)]
+          value = inner[i][0] + w * _sum([a * y for a, y in zip(w_lon, ys)])
+          extrema = inner[i][1:]
+          if limited[c]:
+            for inside, y in zip(c_lon, ys):
+              new = (y, y) + ((1.0, 1.0) if count_ties else ())
+              extrema = update_bounds(extrema, new, inside & c_row)
+          result.append((value,) + extrema)
+        return tuple(result) + inner[-1:]
+
+      inner = lax.fori_loop(0, position.num_lat, row_body, initial)
+      w = _load(level_w, iz)
+      shift = zero
+      if any_limited:
+        c_level = _load(level_c, iz) > 0
+        if source.has_reference:
+          shift = back(_load(reference, slot))
+      result = []
+      for i, c in enumerate(channels):
+        value = acc[i][0] + w * back(inner[i][0])
+        extrema = acc[i][1:]
+        if limited[c]:
+          new = [back(x) for x in inner[i][1:]]
+          new[:2] = [x + shift for x in new[:2]]
+          extrema = update_bounds(extrema, new, c_level)
+        result.append((value,) + extrema)
+      departure_shift, derivative = acc[-1]
+      if source.has_reference:
+        departure_shift = departure_shift + w * shift
+        if count_ties:
+          derivative = derivative + _load(scratch[8], iz) * shift
+      return tuple(result) + ((departure_shift, derivative),)
+
+    return lax.fori_loop(0, position.num_level, level_body, initial)
+
+  def interpolate_source(g, refs, out, v, position):
+    channels = range(sources[g].channels)
 
     def nest(num_lon):
-      def level_body(iz, acc):
-        m = m0 + level0 + iz
-        wraps = low + _sum(
-            [(m >= num_m * n).astype(jnp.int32) for n in range(low + 1, high + 1)]
-        )
-        slot = m - num_m * wraps
-        if source.extra_level:
-          slot = jnp.where((slot == 0) & (wraps > 0), num_m, slot)
-        # Contract rows and columns in the sublane order of the source.
-        there = lambda x: pltpu.roll(x, wraps & 7, 0)  # pylint: disable=cell-var-from-loop
-        back = lambda x: pltpu.roll(x, -wraps & 7, 0)  # pylint: disable=cell-var-from-loop
-        w_lon = [there(_load(lon_w, n)) for n in range(num_lon)]
-        if any_limited:
-          c_lon = [there(_load(lon_c, n)) > 0 for n in range(num_lon)]
-
-        def row_body(ir, inner):
-          w = there(_load(lat_w, ir))
-          if any_limited:
-            c_row = there(_load(lat_c, ir)) > 0
-          row = (arrival + lat0 + ir) & (layout.ring_rows - 1)
-          result = []
-          for c in channels:
-            base = ring_register(row, offsets[g] + c, slot, p0 + lon0)
-            ys = [_load(ring, base + n) for n in range(num_lon)]
-            value = inner[c][0] + w * _sum([a * y for a, y in zip(w_lon, ys)])
-            if limited[c]:
-              lo, hi = inner[c][1:]
-              for inside, y in zip(c_lon, ys):
-                inside = inside & c_row
-                lo = jnp.where(inside, jnp.minimum(lo, y), lo)
-                hi = jnp.where(inside, jnp.maximum(hi, y), hi)
-              result.append((value, lo, hi))
-            else:
-              result.append((value,))
-          return tuple(result) + (zero,)
-
-        inner = lax.fori_loop(0, num_lat, row_body, initial())
-        w = _load(level_w, iz)
-        result = []
-        if any_limited:
-          c_level = _load(level_c, iz) > 0
-          shift = back(_load(reference, slot)) if source.has_reference else zero
-        for c in channels:
-          value = acc[c][0] + w * back(inner[c][0])
-          if limited[c]:
-            lo, hi = acc[c][1:]
-            lo = jnp.where(
-                c_level, jnp.minimum(lo, back(inner[c][1]) + shift), lo
-            )
-            hi = jnp.where(
-                c_level, jnp.maximum(hi, back(inner[c][2]) + shift), hi
-            )
-            result.append((value, lo, hi))
-          else:
-            result.append((value,))
-        if source.has_reference:
-          return tuple(result) + (acc[-1] + w * shift,)
-        return tuple(result) + (zero,)
-
       def run():
-        acc = lax.fori_loop(0, num_level, level_body, initial())
+        *acc, (shift, _) = interpolate(g, refs, v, position, num_lon, channels)
         for c in channels:
-          value = acc[c][0]
-          if limited[c]:
-            shift = acc[-1]
-            value = jnp.minimum(jnp.maximum(value + shift, acc[c][1]), acc[c][2])
+          value, *bounds = acc[c]
+          if bounds:
+            value = jnp.minimum(
+                jnp.maximum(value + shift, bounds[0]), bounds[1]
+            )
             value = value - shift
-          register = (offsets[g] + c) * lift.registers + v
-          out[pl.ds(register * _SUBLANES, _SUBLANES), :] = value
+          _store(out, (offsets[g] + c) * lift.registers + v, value)
 
       return run
 
+    switch_columns(position.case, nest)
+
+  def pull_back_source(g, refs, ring_ct, out_ct, query_cts, v, position):
+    """Adds the cotangents of a register of outputs to those of the inputs."""
+    ring, _, scratch = refs
+    source = sources[g]
+    channels = range(source.channels)
+    lon_w, lat_w, level_w, lon_c, lat_c, level_c = scratch[:6]
+    lon_d, lat_d, level_d = scratch[6:]
+    limited = range(source.limited_start, source.channels)
+    zero = jnp.zeros(_REGISTER, jnp.float32)
+
+    def nest(num_lon):
+      def run():
+        cts = [
+            _load(out_ct, (offsets[g] + c) * lift.registers + v)
+            for c in channels
+        ]
+        d_level = zero
+        bounds = {}
+        if limited:
+          # Clipped values are those of the points that attain the bound.
+          *acc, (shift, d_shift) = interpolate(
+              g, refs, v, position, num_lon, limited, count_ties=True
+          )
+          for i, c in enumerate(limited):
+            value, lo, hi, num_lo, num_hi = acc[i]
+            below = value + shift < lo
+            above = value + shift > hi
+            bounds[c] = [
+                (lo, jnp.where(below, cts[c] / jnp.maximum(num_lo, 1.0), 0.0)),
+                (hi, jnp.where(above, cts[c] / jnp.maximum(num_hi, 1.0), 0.0)),
+            ]
+            d_level = d_level - jnp.where(below | above, cts[c] * d_shift, 0.0)
+            cts[c] = jnp.where(below | above, 0.0, cts[c])
+
+        def level_body(iz, acc):
+          slot, there, back = source_level(source, position, iz)
+          w_lon = [there(_load(lon_w, n)) for n in range(num_lon)]
+          d_lon = [there(_load(lon_d, n)) for n in range(num_lon)]
+          w_level = _load(level_w, iz)
+          source_cts = [there(ct) for ct in cts]
+          weighted_cts = [there(w_level * ct) for ct in cts]
+          if limited:
+            c_lon = [there(_load(lon_c, n)) > 0 for n in range(num_lon)]
+            c_level = _load(level_c, iz) > 0
+            shift = 0.0
+            if source.has_reference:
+              shift = _load(refs[1], slot)
+            source_bounds = {
+                c: [
+                    (there(x), there(jnp.where(c_level, ct, 0.0)))
+                    for x, ct in bounds[c]
+                ]
+                for c in limited
+            }
+
+          def row_body(ir, inner):
+            w = there(_load(lat_w, ir))
+            d = there(_load(lat_d, ir))
+            if limited:
+              c_row = there(_load(lat_c, ir)) > 0
+            products = [zero] * num_lon
+            for c in channels:
+              base = source_register(g, position, ir, c, slot)
+              for n in range(num_lon):
+                y = load_column(ring, base, n, position)
+                products[n] = products[n] + source_cts[c] * y
+                ct = w * w_lon[n] * weighted_cts[c]
+                if c in limited:
+                  inside = c_lon[n] & c_row
+                  for x, bound_ct in source_bounds[c]:
+                    ct = ct + jnp.where(
+                        inside & (y + shift == x), bound_ct, 0.0
+                    )
+                add_to_column(ring_ct, base, n, position, ct)
+            along = _sum([a * y for a, y in zip(w_lon, products)])
+            across = _sum([a * y for a, y in zip(d_lon, products)])
+            return (
+                inner[0] + w * across,
+                inner[1] + d * along,
+                inner[2] + w * along,
+            )
+
+          inner = lax.fori_loop(
+              0, position.num_lat, row_body, (zero, zero, zero)
+          )
+          by_lon, by_lat, total = [back(x) for x in inner]
+          return (
+              acc[0] + w_level * by_lon,
+              acc[1] + w_level * by_lat,
+              acc[2] + _load(level_d, iz) * total,
+          )
+
+        acc = lax.fori_loop(
+            0, position.num_level, level_body, (zero, zero, d_level)
+        )
+        for ref, x in zip(query_cts, acc):
+          _store(ref, v, x if g == 0 else _load(ref, v) + x)
+
+      return run
+
+    switch_columns(position.case, nest)
+
+  def switch_columns(case, nest):
     if len(counts) == 1:
       nest(counts[0])()
     else:
       lax.switch(case, [nest(n) for n in counts])
 
+  def source_register(g, position, ir, channel, slot):
+    """Ring register of the first column of a row, channel and level."""
+    row = (position.row + ir) & (layout.ring_rows - 1)
+    column = first_column if layout.compact else position.column
+    return ring_register(row, offsets[g] + channel, slot, column)
+
+  def locate_column(n, position):
+    """Register and lane shift of column `n` in a compact ring."""
+    column = position.column + n + num_p * lift.lanes  # Not negative.
+    p = column & (num_p - 1) if num_p & (num_p - 1) == 0 else column % num_p
+    shift = (column - p) // num_p
+    return p, jnp.where(shift >= lift.lanes, shift - lift.lanes, shift)
+
+  def load_column(ring, base, n, position):
+    if not layout.compact:
+      return _load(ring, base + n)
+    p, shift = locate_column(n, position)
+    return _rotate_lanes(_load(ring, base + p), shift, lift.lanes)
+
+  def add_to_column(ring_ct, base, n, position, ct):
+    if layout.compact:
+      p, shift = locate_column(n, position)
+      ct = _rotate_lanes(ct, lift.lanes - shift, lift.lanes)
+      base, n = base + p, 0
+    _store(ring_ct, base + n, _load(ring_ct, base + n) + ct)
+
+  def source_level(source, position, iz):
+    """Where to find the source level `iz` of the window of each sublane.
+
+    Returns:
+      The level in the ring, and functions that bring the sublanes of the
+      queries into the order of the source, and back.
+    """
+    # Range of the sublane shifts `(m0 + level offset) // M`.
+    reach = layout.level_shift + _stencil_size(source.order) + 1
+    low, high = -((reach + num_m - 1) // num_m), (num_m - 1 + reach) // num_m
+    m = position.level + iz
+    wraps = low + _sum(
+        [(m >= num_m * n).astype(jnp.int32) for n in range(low + 1, high + 1)]
+    )
+    slot = m - num_m * wraps
+    if source.extra_level:
+      slot = jnp.where((slot == 0) & (wraps > 0), num_m, slot)
+    there = lambda x: pltpu.roll(x, wraps & 7, 0)
+    back = lambda x: pltpu.roll(x, -wraps & 7, 0)
+    return slot, there, back
+
   num_axes = 2 + len(sources)  # Longitude, latitude, and levels per source.
 
-  def store_stencil(stencils, ranges, index, start, weights, cell):
+  def stencil_stride(stencils):
+    num_stencils = min(lift.registers, _BATCH) * num_axes
+    return stencils.shape[0] // (num_stencils * _SUBLANES)
+
+  def store_stencil(refs, index, start, cell, weights, derivatives=()):
     """Stores a stencil and the range of its first position in the register."""
-    index *= _STENCIL_REGISTERS
-    values = [start, cell, *weights]
+    stencils, ranges = refs
+    values = [start, cell, *weights, *derivatives]
     for n, value in enumerate(values):
       value = jnp.broadcast_to(value, _REGISTER).astype(jnp.float32)
-      stencils[pl.ds((index + n) * _SUBLANES, _SUBLANES), :] = value
+      _store(stencils, index * stencil_stride(stencils) + n, value)
     # Going through memory spares a wait for every number the vector unit gives.
     start = start.astype(jnp.float32)
     for n, value in enumerate([-start, start]):
       value = jnp.max(value, axis=0, keepdims=True)
       value = jnp.max(value, axis=1, keepdims=True)
-      at = pl.ds(index // _STENCIL_REGISTERS * 2 + n, 1)
+      at = pl.ds(index * 2 + n, 1)
       ranges[at, :] = jnp.broadcast_to(value, (1, _LANES))
 
   def load_range(ranges, index, size):
@@ -630,61 +859,77 @@ def _make_kernel(layout: _KernelLayout):
     return first, ranges[index * 2 + 1, 0].astype(jnp.int32) - first + size
 
   def spread_stencil(refs, stencils, index, first, count, size, is_limited):
-    index *= _STENCIL_REGISTERS
+    """Writes the weights (and derivatives) of all positions in the range."""
+    weights_ref, cells_ref, *derivatives_ref = refs
+    index *= stencil_stride(stencils)
     start, cell = [_load(stencils, index + n) for n in range(2)]
-    put_weights(
-        refs[0],
-        start - first.astype(jnp.float32),
-        [_load(stencils, index + 2 + n) for n in range(size)],
-        count,
-        cell,
-        refs[1] if is_limited else None,
-    )
+    start = start - first.astype(jnp.float32)
+    load = lambda k: [_load(stencils, index + k + n) for n in range(size)]
+    cells_ref = cells_ref if is_limited else None
+    put_weights(weights_ref, start, load(2), count, cell, cells_ref)
+    for ref in derivatives_ref:
+      put_weights(ref, start, load(2 + size), count)
 
-  def compute_stencils(refs, v, index):
+  def compute_stencils(refs, v, index, with_derivatives):
     """Computes the stencils of the queries of register `v`."""
-    queries, lat_table, vertical, _, _, _, stencils, ranges = refs
-    store = functools.partial(store_stencil, stencils, ranges)
+    queries, lat_table, vertical, _, *stencil_refs = refs
     lon, lat, sigma = [_load(x, v) for x in queries]
     below = _below(order)
 
-    # Clamped to the cells [-lon_shift, lon_shift - 1].
-    limit = float(layout.lon_shift)
-    lon = jnp.minimum(jnp.maximum(lon, -limit), limit)
-    cell = jnp.minimum(jnp.floor(lon), limit - 1)
-    weights = lagrange_interpolation.uniform_lagrange_weights(lon - cell, order)
-    store(index, cell - below, weights, below)
+    def store(index, function, x):
+      if with_derivatives:
+        weights, derivatives, (start, cell) = jax.jvp(
+            function, (x,), (jnp.ones_like(x),), has_aux=True
+        )
+      else:
+        weights, (start, cell) = function(x)
+        derivatives = ()
+      store_stencil(stencil_refs, index, start, cell, weights, derivatives)
 
-    columns = [lat_table[0, n] for n in range(layout.lat_table_columns)]
-    cell, weights = lagrange_interpolation.windowed_latitude_stencil(
-        lat, _unpack_window(columns, _num_constants(order)), order
-    )
-    store(index + 1, cell - below, weights, below)
+    def longitude_stencil(lon):
+      # Clamped to the cells [-lon_shift, lon_shift - 1].
+      limit = float(layout.lon_shift)
+      lon = jnp.where(jnp.abs(lon) > limit, jnp.sign(lon) * limit, lon)
+      cell = jnp.minimum(jnp.floor(lon), limit - 1)
+      weights = lagrange_interpolation.uniform_lagrange_weights(
+          lon - cell, order
+      )
+      return weights, (cell - below, below)
 
+    def latitude_stencil(lat):
+      columns = [lat_table[0, n] for n in range(layout.lat_table_columns)]
+      cell, weights = lagrange_interpolation.windowed_latitude_stencil(
+          lat, _unpack_window(columns, _num_constants(order)), order
+      )
+      return weights, (cell - below, below)
+
+    store(index, longitude_stencil, lon)
+    store(index + 1, latitude_stencil, lat)
     for g, source in enumerate(sources):
-      level_table, _ = vertical[g]
       columns = [
-          _load(level_table, v // num_p * source.table_columns + n)
+          _load(vertical[g][0], v // num_p * source.table_columns + n)
           for n in range(source.table_columns)
       ]
       lower, upper, *columns, level = columns
-      stencil = lagrange_interpolation.windowed_vertical_stencil(
-          jnp.minimum(jnp.maximum(sigma, lower), upper),
-          _unpack_window(columns, _num_constants(source.order, vertical=True)),
-          source.num_nodes,
-          source.order,
-      )
-      store(
-          index + 2 + g,
-          stencil.indices[0] - level.astype(jnp.int32),
-          stencil.weights,
-          stencil.bracket_offset,
-      )
 
-  def interpolate_register(step, refs, v, index):
-    """Interpolates the queries of register `v` in all channels."""
-    _, _, vertical, ring, out, scratch, stencils, ranges = refs
-    lon_w, lat_w, level_w, lon_c, lat_c, level_c = scratch
+      def vertical_stencil(sigma):
+        stencil = lagrange_interpolation.windowed_vertical_stencil(
+            jnp.minimum(jnp.maximum(sigma, lower), upper),  # pylint: disable=cell-var-from-loop
+            _unpack_window(  # pylint: disable=cell-var-from-loop
+                columns, _num_constants(source.order, vertical=True)
+            ),
+            source.num_nodes,  # pylint: disable=cell-var-from-loop
+            source.order,  # pylint: disable=cell-var-from-loop
+        )
+        start = stencil.indices[0] - level.astype(jnp.int32)  # pylint: disable=cell-var-from-loop
+        return stencil.weights, (start, stencil.bracket_offset)
+
+      store(index + 2 + g, vertical_stencil, sigma)
+
+  def visit_register(step, refs, v, index, visit):
+    """Calls `visit(g, refs, position)` for every source of a register."""
+    _, _, vertical, (ring, scratch), stencils, ranges = refs
+    lon_refs, lat_refs, level_refs = [scratch[n::3] for n in range(3)]
     any_limited = any(s.limited_start < s.channels for s in sources)
     m, p = divmod(v, num_p)
 
@@ -700,21 +945,20 @@ def _make_kernel(layout: _KernelLayout):
               for a, low, high in zip(above, counts, counts[1:])
           ]
       )
-    lon0 = jnp.minimum(lon0, first_column + layout.window_columns - count)
-    spread_stencil(
-        (lon_w, lon_c), stencils, index, lon0, count, size, any_limited
-    )
+    lon0 = jnp.minimum(lon0, last_window - count)
+    spread_stencil(lon_refs, stencils, index, lon0, count, size, any_limited)
     lat0, num_lat = load_range(ranges, index + 1, size)
     spread_stencil(
-        (lat_w, lat_c), stencils, index + 1, lat0, num_lat, size, any_limited
+        lat_refs, stencils, index + 1, lat0, num_lat, size, any_limited
     )
+    # Ring row of stencil row 0 of the arrival row.
+    row = step - (layout.window_rows - 1) + layout.lat_shift + _below(order)
 
-    first_row = step - (layout.window_rows - 1)  # Of the window, in the ring.
     for g, source in enumerate(sources):
       level_size = _stencil_size(source.order)
       level0, num_level = load_range(ranges, index + 2 + g, level_size)
       spread_stencil(
-          (level_w, level_c),
+          level_refs,
           stencils,
           index + 2 + g,
           level0,
@@ -722,24 +966,38 @@ def _make_kernel(layout: _KernelLayout):
           level_size,
           source.limited_start < source.channels,
       )
-      interpolate_source(
-          g,
-          vertical[g][1],
-          ring,
-          out,
-          scratch,
-          v,
-          m,
-          p,
-          # Ring row of stencil row 0 of an arrival row.
-          first_row + layout.lat_shift + _below(order),
-          (lat0, num_lat),
-          (level0, num_level),
-          lon0,
-          case,
+      position = _Position(
+          row=row + lat0,
+          num_lat=num_lat,
+          level=m + level0,
+          num_level=num_level,
+          column=p + lon0,
+          case=case,
       )
+      visit(g, (ring, vertical[g][1], scratch), position)
 
-  def kernel(*refs):
+  def visit_registers(step, refs, visit, with_derivatives=False):
+    """Calls `visit(v, g, refs, position)` for every register and source."""
+    for first in range(0, lift.registers, _BATCH):
+      batch = range(first, min(first + _BATCH, lift.registers))
+      for v in batch:
+        compute_stencils(refs, v, (v - first) * num_axes, with_derivatives)
+      for v in batch:
+        visit_register(
+            step, refs, v, (v - first) * num_axes, functools.partial(visit, v)
+        )
+
+  def is_filling(step):
+    """Whether the window of an arrival row is still incomplete."""
+    ranges = [
+        (start, start + layout.window_rows - 1)
+        for start in layout.segment_steps
+    ]
+    inside = [(step >= start) & (step < stop) for start, stop in ranges]
+    return functools.reduce(jnp.logical_or, inside)
+
+  def parse(refs):
+    """Splits the references that both kernels have."""
     refs = list(refs)
     take = lambda n: [refs.pop(0) for _ in range(n)]
     fields = take(len(sources))
@@ -750,39 +1008,261 @@ def _make_kernel(layout: _KernelLayout):
       (level_table,) = take(1)
       (reference,) = take(1) if source.has_reference else (None,)
       vertical.append((level_table, reference))
-    (out, ring) = take(2)
-    scratch = take(6)
-    (stencils, ranges) = take(2)
+    return fields, (queries, lat_table, vertical), refs
+
+  def kernel(*refs):
+    fields, inputs, (out, ring, stencils, ranges, *scratch) = parse(refs)
     step = pl.program_id(0)
     ingest(fields, ring, step)
-    filling = functools.reduce(
-        jnp.logical_or,
-        [
-            (step >= start) & (step < start + layout.window_rows - 1)
-            for start in layout.segment_steps
-        ],
+
+    @pl.when(~is_filling(step))
+    def _():
+      visit_registers(
+          step,
+          (*inputs, (ring, scratch), stencils, ranges),
+          lambda v, g, refs, position: interpolate_source(
+              g, refs, out, v, position
+          ),
+      )
+
+  def start_row(ring_ct, step):
+    row = step & (layout.ring_rows - 1)
+    zero = jnp.zeros(_REGISTER, jnp.float32)
+    for n in range(layout.ring_registers(total) // layout.ring_rows):
+      register = ring_register(row, 0, 0, first_column) + n
+      _store(ring_ct, register, zero)
+
+  def finish_row(ring_ct, field_cts, step):
+    """The transpose of `ingest`, for the row that leaves the window."""
+    row = (step - (layout.window_rows - 1)) & (layout.ring_rows - 1)
+    lane = lax.broadcasted_iota(jnp.int32, _REGISTER, 1)
+    for g, source in enumerate(sources):
+      ms = num_m + source.extra_level
+      for c in range(source.channels):
+        for m in range(ms):
+          for p in range(num_p):
+            parts = []
+            for column in range(first_column, first_column + num_columns):
+              if column % num_p == p:
+                y = _load(
+                    ring_ct, ring_register(row, offsets[g] + c, m, column)
+                )
+                shift = (column - p) // num_p
+                parts.append(_shift_lanes(y, -shift, lift.lanes))
+            ct = _sum(parts)
+            if lift.lanes < _LANES:
+              ct = jnp.where(lane < lift.lanes, ct, 0.0)
+            _store(field_cts[g], (c * ms + m) * num_p + p, ct)
+
+  def adjoint_kernel(*refs):
+    fields, inputs, refs = parse(refs)
+    out_ct, *refs = refs
+    field_cts, refs = refs[: len(sources)], refs[len(sources) :]
+    query_cts, refs = refs[:3], refs[3:]
+    ring, stencils, ranges, *scratch = refs
+    ring_ct = scratch.pop()
+    step = pl.program_id(0)
+    ingest(fields, ring, step)
+    start_row(ring_ct, step)
+
+    @pl.when(~is_filling(step) & (step < layout.num_steps))
+    def _():
+      visit_registers(
+          step,
+          (*inputs, (ring, scratch), stencils, ranges),
+          lambda v, g, refs, position: pull_back_source(
+              g, refs, ring_ct, out_ct, query_cts, v, position
+          ),
+          with_derivatives=True,
+      )
+
+    @pl.when(step >= layout.window_rows - 1)
+    def _():
+      finish_row(ring_ct, field_cts, step)
+
+  return kernel, adjoint_kernel
+
+
+def _stencil_registers(layout: _KernelLayout, adjoint: bool) -> int:
+  """Registers to store the stencils of a batch of registers of queries."""
+  num_stencils = min(layout.lift.registers, _BATCH) * (2 + len(layout.sources))
+  return num_stencils * (
+      _ADJOINT_STENCIL_REGISTERS if adjoint else _STENCIL_REGISTERS
+  )
+
+
+def _ring_channels(layout: _KernelLayout, adjoint: bool) -> int:
+  """Number of channels for which the scratch memory suffices."""
+  register = _SUBLANES * _LANES * 4
+  num_rings = 2 if adjoint else 1
+  available = _SCRATCH_BYTES // register - _stencil_registers(layout, adjoint)
+  return max(available // (num_rings * layout.ring_registers(1)), 0)
+
+
+def _fit_ring(layout: _KernelLayout, adjoint: bool) -> _KernelLayout:
+  """`layout` with the fastest ring that fits at least one channel."""
+  return dataclasses.replace(
+      layout, compact=_ring_channels(layout, adjoint) == 0
+  )
+
+
+def _channel_chunks(
+    layout: _KernelLayout, adjoint: bool
+) -> list[list[tuple[int, int, int]]]:
+  """Groups `(source, start, stop)` of channels whose scratch memory fits."""
+  sources = layout.sources
+  limit = max(_ring_channels(layout, adjoint), 1)
+  if sum(s.channels for s in sources) <= limit:
+    return [[(g, 0, s.channels) for g, s in enumerate(sources)]]
+  return [
+      [(g, c, min(c + limit, source.channels))]
+      for g, source in enumerate(sources)
+      for c in range(0, source.channels, limit)
+  ]
+
+
+def _call_kernel(inputs, layout: _KernelLayout, interpret: bool, out_ct=None):
+  """Calls the kernel, or its adjoint if given a cotangent `out_ct`."""
+  fields, queries, lat_table, vertical = inputs
+  lift, window_rows = layout.lift, layout.window_rows
+  num_rows = lat_table.shape[0]
+  channels = sum(s.channels for s in layout.sources)
+
+  def arrival_row(step):
+    filled = [
+        jnp.clip(step - start, 0, window_rows - 1)
+        for start in layout.segment_steps
+    ]
+    return jnp.minimum(step - _sum(filled), num_rows - 1)
+
+  source_row = lambda step: jnp.minimum(step, layout.num_steps - 1)
+  finished_row = lambda step: jnp.maximum(step - (window_rows - 1), 0)
+  constant = lambda step: 0
+
+  def spec(x, index):
+    shape = (None,) + x.shape[1:]
+    return pl.BlockSpec(shape, lambda step: (index(step), 0, 0))
+
+  args = [(x, source_row) for x in fields]
+  args += [(x, arrival_row) for x in (*queries, lat_table)]
+  args += [(x, constant) for x in jax.tree.leaves(vertical)]
+
+  scratch = lambda n: pltpu.VMEM((n * _SUBLANES, _LANES), jnp.float32)
+  ring = scratch(layout.ring_registers(channels))
+  num_stencils = min(lift.registers, _BATCH) * (2 + len(layout.sources))
+  scratch_shapes = [
+      ring,
+      scratch(_stencil_registers(layout, adjoint=out_ct is not None)),
+      pltpu.VMEM((num_stencils * 2, _LANES), jnp.float32),
+  ]
+  levels = 2 * layout.level_shift + 1 + 4 + 2
+  stencil = [scratch(n) for n in (layout.window_columns, window_rows, levels)]
+
+  as_struct = lambda x: jax.ShapeDtypeStruct(x.shape, jnp.float32)
+  kernel, adjoint_kernel = _make_kernels(layout)
+  if out_ct is None:
+    shape = (num_rows, channels * lift.registers * _SUBLANES, _LANES)
+    out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    out_specs = spec(out, arrival_row)
+    num_steps = layout.num_steps
+    scratch_shapes += stencil * 2
+  else:
+    kernel = adjoint_kernel
+    args.append((out_ct, arrival_row))
+    out = tuple(as_struct(x) for x in (*fields, *queries))
+    indices = [finished_row] * len(fields) + [arrival_row] * len(queries)
+    out_specs = tuple(spec(x, index) for x, index in zip(out, indices))
+    num_steps = layout.num_steps + window_rows - 1
+    scratch_shapes += stencil * 3 + [ring]
+  return pl.pallas_call(
+      kernel,
+      grid=(num_steps,),
+      in_specs=[spec(x, index) for x, index in args],
+      out_specs=out_specs,
+      out_shape=out,
+      scratch_shapes=scratch_shapes,
+      interpret=interpret,
+  )(*(x for x, _ in args))
+
+
+def _interpolate_lifted(
+    fields, queries, tables, layout: _KernelLayout, interpret: bool
+):
+  """The kernel's output, with the adjoint kernel as its derivative.
+
+  Args:
+    fields: per source, [step, channel * registers * 8, 128] rows.
+    queries: the lifted `_Queries`.
+    tables: the `_latitude_table` and per source the lifted `_level_table` and
+      bound reference (or None). They are taken as constant.
+    layout: static geometry of the kernel.
+    interpret: whether to run the Pallas interpreter.
+
+  Returns:
+    [row, channel * registers * 8, 128] values.
+  """
+  ends = np.cumsum([0] + [s.channels for s in layout.sources])
+
+  def chunks(fields, queries, tables, adjoint):
+    """Yields channel groups, and the inputs and layout of the kernel."""
+    lat_table, vertical = tables
+    ring_layout = _fit_ring(layout, adjoint)
+    for chunk in _channel_chunks(ring_layout, adjoint):
+      statics = [
+          layout.sources[g].slice_channels(start, stop)
+          for g, start, stop in chunk
+      ]
+      slices = []
+      for g, start, stop in chunk:
+        size = fields[g].shape[1] // layout.sources[g].channels
+        slices.append(slice(start * size, stop * size))
+      chunk_vertical = [
+          (vertical[g][0], vertical[g][1] if s.has_reference else None)
+          for (g, _, _), s in zip(chunk, statics)
+      ]
+      values = [fields[g][:, at] for (g, _, _), at in zip(chunk, slices)]
+      yield (
+          chunk,
+          (values, queries, lat_table, chunk_vertical),
+          dataclasses.replace(ring_layout, sources=tuple(statics)),
+      )
+
+  @jax.custom_vjp
+  def function(*args):
+    results = [
+        _call_kernel(inputs, chunk_layout, interpret)
+        for _, inputs, chunk_layout in chunks(*args, adjoint=False)
+    ]
+    return jnp.concatenate(results, axis=1)
+
+  def forward(*args):
+    return function(*args), args
+
+  def backward(args, out_ct):
+    fields, queries, _ = args
+    size = layout.lift.registers * _SUBLANES
+    field_cts = [[] for _ in fields]
+    query_cts = []
+    for chunk, inputs, chunk_layout in chunks(*args, adjoint=True):
+      first = ends[chunk[0][0]] + chunk[0][1]
+      channels = sum(s.channels for s in chunk_layout.sources)
+      cts = _call_kernel(
+          inputs,
+          chunk_layout,
+          interpret,
+          out_ct[:, first * size : (first + channels) * size],
+      )
+      for (g, _, _), ct in zip(chunk, cts):
+        field_cts[g].append(ct)
+      query_cts.append(cts[len(chunk) :])
+    return (
+        [jnp.concatenate(x, axis=1) for x in field_cts],
+        type(queries)(*(_sum(x) for x in zip(*query_cts))),
+        None,  # The tables are constant.
     )
 
-    @pl.when(~filling)
-    def _():
-      refs = (
-          queries,
-          lat_table,
-          vertical,
-          ring,
-          out,
-          scratch,
-          stencils,
-          ranges,
-      )
-      for first in range(0, lift.registers, _BATCH):
-        batch = range(first, min(first + _BATCH, lift.registers))
-        for v in batch:
-          compute_stencils(refs, v, (v - first) * num_axes)
-        for v in batch:
-          interpolate_register(step, refs, v, (v - first) * num_axes)
-
-  return kernel
+  function.defvjp(forward, backward)
+  return function(fields, queries, tables)
 
 
 def _run_kernel(
@@ -805,9 +1285,6 @@ def _run_kernel(
   """
   lift = layout.lift
   num_rows = lat_table.shape[0]
-  registers = lift.registers
-  window_rows = layout.window_rows
-  num_steps = num_rows + len(layout.segments) * (window_rows - 1)
 
   def lift_source(source: _Source) -> jax.Array:
     """[step, channel * M * P * 8, 128]."""
@@ -822,7 +1299,9 @@ def _run_kernel(
       last = jnp.pad(last, [(0, 0)] * 4 + [(0, _LANES - lift.lanes)])
       last = jnp.concatenate([last, y[:, :, 0, :, 1:]], axis=-2)
       y = jnp.concatenate([y, last[:, :, jnp.newaxis]], axis=2)
-    return y.transpose(1, 0, *range(2, y.ndim)).reshape(num_steps, -1, _LANES)
+    return y.transpose(1, 0, *range(2, y.ndim)).reshape(
+        layout.num_steps, -1, _LANES
+    )
 
   def lift_levels(x: jax.Array) -> jax.Array:
     """[level, column] -> [1, M * column * 8, 128], alike in all lanes."""
@@ -831,64 +1310,28 @@ def _run_kernel(
     x = x.transpose(1, 2, 0).reshape(1, -1, 1)
     return jnp.broadcast_to(x, x.shape[:-1] + (_LANES,))
 
-  def arrival_row(step):
-    filled = [
-        jnp.clip(step - start, 0, window_rows - 1)
-        for start in layout.segment_steps
-    ]
-    return step - _sum(filled)
-
-  source_row = lambda step: step
-
-  def spec(x, index):
-    shape = (None,) + x.shape[1:]
-    return pl.BlockSpec(shape, lambda step: (index(step), 0, 0))
-
-  args, specs = [], []
-
-  def add(x, index):
-    args.append(x)
-    specs.append(spec(x, index))
-
-  for source in sources:
-    add(lift_source(source), source_row)
-  for x in queries:
-    add(x, arrival_row)
-  add(lat_table[:, jnp.newaxis], arrival_row)
+  vertical = []
   for source, static in zip(sources, layout.sources):
-    table = _level_table(
-        source, block.levels, layout.level_shift, jnp.float32
-    )
-    add(lift_levels(table), lambda step: 0)
+    table = _level_table(source, block.levels, layout.level_shift, jnp.float32)
+    reference = None
     if static.has_reference:
-      reference = source.reference[block.levels, jnp.newaxis]
-      add(lift_levels(reference), lambda step: 0)
-
+      reference = lift_levels(source.reference[block.levels, jnp.newaxis])
+    vertical.append((lift_levels(table), reference))
+  tables = (lat_table[:, jnp.newaxis], vertical)
+  result = _interpolate_lifted(
+      [lift_source(s) for s in sources],
+      queries,
+      jax.tree.map(lax.stop_gradient, tables),
+      layout,
+      interpret,
+  )
   channels = sum(s.channels for s in layout.sources)
-  shape = (num_rows, channels * registers * _SUBLANES, _LANES)
-  out = jax.ShapeDtypeStruct(shape, jnp.float32)
-  scratch = lambda n: pltpu.VMEM((n * _SUBLANES, _LANES), jnp.float32)
-  columns = layout.window_columns
-  levels = 2 * layout.level_shift + 1 + 4 + 2
-  num_stencils = min(registers, _BATCH) * (2 + len(layout.sources))
-  result = pl.pallas_call(
-      _make_kernel(layout),
-      grid=(num_steps,),
-      in_specs=specs,
-      out_specs=spec(out, arrival_row),
-      out_shape=out,
-      scratch_shapes=[scratch(layout.ring_registers(channels))]
-      + [scratch(n) for n in (columns, window_rows, levels)] * 2
-      + [
-          scratch(num_stencils * _STENCIL_REGISTERS),
-          pltpu.VMEM((num_stencils * 2, _LANES), jnp.float32),
-      ],
-      interpret=interpret,
-  )(*args)
   result = lift.inverse(result.reshape(num_rows, channels, -1, _LANES))
   result = result.transpose(2, 0, 1, 3)  # [channel, level, row, lon]
   ends = np.cumsum([s.channels for s in layout.sources])
-  return [result[end - s.channels : end] for end, s in zip(ends, layout.sources)]
+  return [
+      result[end - s.channels : end] for end, s in zip(ends, layout.sources)
+  ]
 
 
 #  =============================================================================
@@ -981,35 +1424,6 @@ def _source_steps(
   return jnp.concatenate(steps, axis=-2)
 
 
-def _matmul_arguments(
-    grid: spherical_harmonic.Grid, lon: jax.Array, max_lat_shift: int
-) -> tuple[jax.Array, tuple[int, ...]]:
-  """Makes 'matmul' compute what the kernel does.
-
-  Args:
-    grid: the horizontal grid.
-    lon: query longitudes, [level, longitude, latitude].
-    max_lat_shift: limit of the displacement in latitude.
-
-  Returns:
-    The longitudes, clamped like in the kernel (with zero derivatives where they
-    are), and `lon_stride` of `semi_lagrangian_matmul.interpolate_3d_grid`.
-  """
-  lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift)
-  lon_shift = _max_lon_shift(lat_shift)
-  kept_lons = _kept_lons(_segments(grid, lat_shift, lon_shift))
-  stride = grid.longitude_nodes // kept_lons
-  first_lon = float(grid.nodal_axes[0][0])
-  spacing = 2 * np.pi / kept_lons
-  arrival = np.arange(grid.longitude_nodes)[:, np.newaxis] // stride
-  cells = _lon_displacement(grid, lon, kept_lons, arrival)
-  spacing, arrival = (np.asarray(x, lon.dtype) for x in (spacing, arrival))
-  limit = jnp.clip(cells, -lon_shift, lon_shift)
-  clamped = lax.stop_gradient(first_lon + (arrival + limit) * spacing)
-  lon = jnp.where(jnp.abs(cells) > lon_shift, clamped, lon)
-  return lon, tuple(int(x) for x in stride)
-
-
 def _to_thinned_order(
     x: jax.Array, segments: Sequence[_Segment], *, inverse: bool = False
 ) -> jax.Array:
@@ -1032,25 +1446,6 @@ def _to_thinned_order(
 #  =============================================================================
 #  Interpolation.
 #  =============================================================================
-
-
-def _channel_chunks(
-    sources: Sequence[_Source], layout: _KernelLayout
-) -> list[list[tuple[int, _Source]]]:
-  """Splits the channels into groups whose scratch memory fits."""
-  register = _SUBLANES * _LANES * 4
-  stencils = _BATCH * (2 + len(sources)) * _STENCIL_REGISTERS * register
-  limit = max(
-      1,
-      (_SCRATCH_BYTES - stencils) // (layout.ring_registers(1) * register),
-  )
-  if sum(s.num_channels for s in sources) <= limit:
-    return [list(enumerate(sources))]
-  return [
-      [(g, source.channels(c, min(c + limit, source.num_channels)))]
-      for g, source in enumerate(sources)
-      for c in range(0, source.num_channels, limit)
-  ]
 
 
 def _interpolate_block(
@@ -1102,12 +1497,23 @@ def _interpolate_block(
       ),
       sigma=sigma,
   )
-  lat_table = _latitude_table(
-      grid, order, block.rows, lat_shift, sin_lat.dtype
-  )
+  lat_table = _latitude_table(grid, order, block.rows, lat_shift, sin_lat.dtype)
   lift = _Lift.create(num_levels, n_lon)
-  layout = functools.partial(
-      _KernelLayout,
+  layout = _KernelLayout(
+      sources=tuple(
+          _KernelSource(
+              channels=s.num_channels,
+              limited_start=s.limited_start,
+              has_reference=(
+                  s.reference is not None and s.limited_start < s.num_channels
+              ),
+              extra_level=s.values.shape[1] > lift.m * _SUBLANES,
+              num_nodes=s.nodes.shape[0],
+              table_columns=_num_level_columns(s, level_shift),
+              order=s.order,
+          )
+          for s in sources
+      ),
       lift=lift,
       order=order,
       lat_shift=lat_shift,
@@ -1116,50 +1522,28 @@ def _interpolate_block(
       segments=segments,
   )
 
-  def static(source):
-    return _KernelSource(
-        channels=source.num_channels,
-        limited_start=source.limited_start,
-        has_reference=(
-            source.reference is not None
-            and source.limited_start < source.num_channels
-        ),
-        extra_level=source.values.shape[1] > lift.m * _SUBLANES,
-        num_nodes=source.nodes.shape[0],
-        table_columns=_num_level_columns(source, level_shift),
-        order=source.order,
-    )
-
-  interpret = not lagrange_interpolation.targets_tpu(grid)
-  lifted_queries = [lift(x) for x in queries]
-  parts = [[] for _ in sources]
-  full = layout(sources=tuple(static(s) for s in sources))
-  for chunk in _channel_chunks(sources, full):
-    indices, chunk_sources = zip(*chunk)
-    results = _run_kernel(
-        chunk_sources,
-        lifted_queries,
-        lat_table,
-        layout(sources=tuple(static(s) for s in chunk_sources)),
-        block,
-        interpret,
-    )
-    for g, result in zip(indices, results):
-      parts[g].append(result)
+  results = _run_kernel(
+      sources,
+      _Queries(*(lift(x) for x in queries)),
+      lat_table,
+      layout,
+      block,
+      interpret=not lagrange_interpolation.targets_tpu(grid),
+  )
   return [
-      _to_thinned_order(
-          jnp.concatenate(p, axis=0), segments, inverse=True
-      ).swapaxes(2, 3)
-      for p in parts
+      _to_thinned_order(x, segments, inverse=True).swapaxes(2, 3)
+      for x in results
   ]
 
 
 def _local_segments(
     segments: Sequence[_Segment], start: int, stop: int
 ) -> tuple[_Segment, ...]:
-  """The part of the segments within rows `[start, stop)`, numbered from there."""
+  """The part of the segments in rows `[start, stop)`, numbered from there."""
   clipped = [
-      _Segment(max(s.start, start) - start, min(s.stop, stop) - start, s.kept_lons)
+      _Segment(
+          max(s.start, start) - start, min(s.stop, stop) - start, s.kept_lons
+      )
       for s in segments
   ]
   return tuple(s for s in clipped if s.start < s.stop)
@@ -1171,7 +1555,7 @@ def _slice_with_edges(
   """`x[start:start + size]` along `axis`, up to `pad` beyond either end."""
   width = [(0, 0)] * x.ndim
   width[axis] = (pad, pad)
-  x = jnp.pad(x, width, mode='edge')
+  x = jnp.pad(x, width, mode="edge")
   return lax.dynamic_slice_in_dim(x, start + pad, size, axis)
 
 
@@ -1197,17 +1581,18 @@ def _interpolate_shard(
     level_shift: vertical window half-width.
   """
   mesh = grid.spmd_mesh
-  x_shards, y_shards = mesh.shape['x'], mesh.shape['y']
+  x_shards, y_shards = mesh.shape["x"], mesh.shape["y"]
   z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
   num_levels, num_lons, num_rows = queries[0].shape
   if x_shards > 1:
     # The kernel relies on longitude being periodic, so every shard along 'x'
     # interpolates all longitudes.
-    queries = [lax.all_gather(q, 'x', axis=1, tiled=True) for q in queries]
+    queries = [lax.all_gather(q, "x", axis=1, tiled=True) for q in queries]
 
   # Latitude rows `first_row - lat_halo` to `first_row + num_rows + lat_halo`.
   lat_halo = lat_shift + lagrange_interpolation.HALO_WIDTH
-  # Levels `first_level - level_halo` to `first_level + num_levels + level_halo`.
+  # Levels `first_level - level_halo` to
+  # `first_level + num_levels + level_halo`.
   level_halo = level_shift + 2 if z_shards > 1 else 0
   first_row, first_level = 0, 0
   extended = []
@@ -1244,7 +1629,7 @@ def _interpolate_shard(
   # The halo levels take part in the kernel's register layout, so they are
   # interpolated too, at the departure points of the nearest level.
   pad = [(level_halo, level_halo), (0, 0), (0, 0)]
-  queries = [jnp.pad(q, pad, mode='edge') for q in queries]
+  queries = [jnp.pad(q, pad, mode="edge") for q in queries]
   all_levels = num_levels * z_shards
   levels = first_level - level_halo + jnp.arange(queries[0].shape[0])
   levels = jnp.clip(levels, 0, all_levels - 1).astype(jnp.int32)
@@ -1278,13 +1663,13 @@ def _interpolate_shard(
   else:
     index = np.array([distinct.index(s) for s in shard_segments])
     results = lax.switch(
-        jnp.asarray(index)[lax.axis_index('y')],
+        jnp.asarray(index)[lax.axis_index("y")],
         [branch(s) for s in distinct],
         *operands,
     )
   results = [r[:, level_halo : level_halo + num_levels] for r in results]
   if x_shards > 1:
-    start = lax.axis_index('x') * num_lons
+    start = lax.axis_index("x") * num_lons
     results = [
         lax.dynamic_slice_in_dim(r, start, num_lons, axis=2) for r in results
     ]
@@ -1316,7 +1701,7 @@ def _interpolate(
   mesh = semi_lagrangian_matmul.spatial_mesh(grid)
   if mesh is None:
     segments = _segments(
-        grid, kwargs['lat_shift'], _max_lon_shift(kwargs['lat_shift'])
+        grid, kwargs["lat_shift"], _max_lon_shift(kwargs["lat_shift"])
     )
     block = _Block(
         segments,
@@ -1331,11 +1716,13 @@ def _interpolate(
         )
         for s in sources
     ]
-    return _interpolate_block(sources, grid, lon, sin_lat, sigma, block, **kwargs)
+    return _interpolate_block(
+        sources, grid, lon, sin_lat, sigma, block, **kwargs
+    )
 
-  z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
-  query_spec = P(z_axis, 'x', 'y')
-  value_spec = P(None, z_axis, 'x', 'y')
+  z_axis = "z" if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
+  query_spec = P(z_axis, "x", "y")
+  value_spec = P(None, z_axis, "x", "y")
   constants = [(s.nodes, s.reference) for s in sources]
 
   def function(values, queries, constants):
@@ -1356,28 +1743,13 @@ def _interpolate(
           jax.tree.map(lambda _: P(), constants),
       ),
       out_specs=[value_spec] * len(sources),
-      axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
-      # The scratch memory of the Pallas interpreter has no axis types. They only
-      # matter for differentiation, which doesn't reach this function.
+      axis_names=frozenset("zxy") & frozenset(mesh.axis_names),
+      # The scratch memory of the Pallas interpreter has no axis types. Without
+      # them, JAX still transposes this function correctly since its outputs
+      # are sharded along all axes of the mesh, and so are its inputs except
+      # for the constants, which are not differentiated.
       check_vma=False,
   )([s.values for s in sources], [lon, sin_lat, sigma], constants)
-
-
-def _with_matmul_gradient(function, reference):
-  """`function` with the reverse-mode derivative of `reference`."""
-
-  @jax.custom_vjp
-  def wrapped(*args):
-    return function(*args)
-
-  def forward(*args):
-    return function(*args), args
-
-  def backward(args, cotangent):
-    return jax.vjp(reference, *args)[1](cotangent)
-
-  wrapped.defvjp(forward, backward)
-  return wrapped
 
 
 def _is_supported(
@@ -1405,7 +1777,7 @@ def interpolate_3d_grid(
     *,
     order: str,
     limiter: str | None,
-    vertical_order: Literal['linear', 'cubic'],
+    vertical_order: Literal["linear", "cubic"],
     limiter_bound_reference: Array | None,
     max_lat_shift: int,
     max_vertical_shift: int,
@@ -1414,17 +1786,15 @@ def interpolate_3d_grid(
 ) -> tuple[jax.Array, jax.Array | None]:
   """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
 
-  Falls back to that function on a grid with nodal padding, for dtypes other than
-  float32 and for fewer than 8 levels.
+  Falls back to that function on a grid with nodal padding, for dtypes other
+  than float32 and for fewer than 8 levels.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start
   if limited_start >= num_channels:
     limiter_bound_reference = None
 
-  def matmul(
-      fields, lon, sin_lat, sigma, nodes, reference, lon_stride=None
-  ):
+  def matmul(fields, lon, sin_lat, sigma, nodes, reference, lon_stride=None):
     return semi_lagrangian_matmul.interpolate_3d_grid(
         fields,
         grid,
@@ -1442,10 +1812,6 @@ def interpolate_3d_grid(
         trilinear_channel_start=trilinear_channel_start,
         lon_stride=lon_stride,
     )
-
-  def reference_function(fields, lon, *args):
-    lon, lon_stride = _matmul_arguments(grid, lon, max_lat_shift)
-    return matmul(fields, lon, *args, lon_stride=lon_stride)
 
   args = (fields_4d, lon, sin_lat, sigma, sigma_nodes, limiter_bound_reference)
   if (
@@ -1475,8 +1841,8 @@ def interpolate_3d_grid(
     if trilinear_channel_start is None:
       return values, None
     if (
-        order == 'linear'
-        and vertical_order == 'linear'
+        order == "linear"
+        and vertical_order == "linear"
         and limited_start >= num_channels
     ):
       return values, values[trilinear_channel_start:]
@@ -1484,11 +1850,11 @@ def interpolate_3d_grid(
       return values, values[:0]
     fields = fields[trilinear_channel_start:]
     (trilinear,) = run(
-        [_Source(fields, nodes, 'linear', fields.shape[0])], order='linear'
+        [_Source(fields, nodes, "linear", fields.shape[0])], order="linear"
     )
     return values, trilinear
 
-  return _with_matmul_gradient(function, reference_function)(*args)
+  return function(*args)
 
 
 def interpolate_3d_wind_and_sigma_dot(
@@ -1530,10 +1896,6 @@ def interpolate_3d_wind_and_sigma_dot(
         lon_stride=lon_stride,
     )
 
-  def reference_function(wind, sigma_dot, lon, *args):
-    lon, lon_stride = _matmul_arguments(grid, lon, max_lat_shift)
-    return matmul(wind, sigma_dot, lon, *args, lon_stride=lon_stride)
-
   args = (wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries)
   if not _is_supported(grid, lon, wind, sigma_dot, sin_lat, sigma):
     return matmul(*args)
@@ -1543,7 +1905,7 @@ def interpolate_3d_wind_and_sigma_dot(
         _Source(
             x,
             jnp.asarray(nodes, jnp.float32),
-            'linear',
+            "linear",
             x.shape[0],
         )
         for x, nodes in (
@@ -1557,10 +1919,10 @@ def interpolate_3d_wind_and_sigma_dot(
         lon,
         sin_lat,
         sigma,
-        order='linear',
+        order="linear",
         max_lat_shift=max_lat_shift,
         max_vertical_shift=max_vertical_shift,
     )
     return wind_out, sigma_dot_out[0]
 
-  return _with_matmul_gradient(function, reference_function)(*args)
+  return function(*args)

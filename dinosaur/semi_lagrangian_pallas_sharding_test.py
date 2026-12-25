@@ -42,7 +42,7 @@ except RuntimeError:
 
 def _sharded(grid, z, x, y):
   devices = np.array(jax.devices()[: z * x * y]).reshape((z, x, y))
-  mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
+  mesh = jax.sharding.Mesh(devices, axis_names=["z", "x", "y"])
   return dataclasses.replace(
       grid,
       spmd_mesh=mesh,
@@ -57,7 +57,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
   def setUp(self):
     super().setUp()
     if len(jax.devices()) < _NUM_DEVICES:
-      self.skipTest(f'needs {_NUM_DEVICES} devices')
+      self.skipTest(f"needs {_NUM_DEVICES} devices")
 
   @parameterized.parameters(
       dict(z=1, x=1, y=2),
@@ -89,13 +89,13 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
             grid,
             *queries,
             nodes,
-            order='cubic',
-            vertical_order='cubic',
-            limiter='quasi_monotone',
+            order="cubic",
+            vertical_order="cubic",
+            limiter="quasi_monotone",
             limited_channel_start=1,
             trilinear_channel_start=1,
             limiter_bound_reference=100 * nodes**2,
-            method='pallas',
+            method="pallas",
             max_lat_shift=2,
             max_vertical_shift=2,
         )
@@ -138,5 +138,5 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       np.testing.assert_allclose(a, b, atol=1e-5 * np.abs(b).max())
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
   absltest.main()
