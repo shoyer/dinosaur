@@ -121,6 +121,12 @@ _CHUNK_OVERHEAD_IN_CHANNELS = 0.5
 # which it uses blocks of `_TPU_BLOCK_LEVELS` levels.
 _WIND_SIGMA_DOT_BLOCK_VMEM_PROBE = 118 * _MIB
 
+# Precision of the longitude products on TPU. None: full float32 (six bfloat16
+# passes). Otherwise a cheaper precision, e.g. `lax.Precision.HIGH` (three
+# passes), applied to the deviations of each source row from its zonal mean,
+# which are small enough to need fewer significant bits.
+_TPU_LON_PRECISION: jax.lax.PrecisionLike = None
+
 # TPU (8, 128) tiling of 32-bit arrays: the minor axis is padded to a multiple
 # of 128 lanes and the second-minor axis to a multiple of 8 sublanes. Buffer
 # footprint estimates and the K axis of the one-hot products use these.
@@ -425,6 +431,38 @@ def _select_last_axis(
       (((values.ndim - 1,), (1,)), ((), ())),
       precision=_resolve_rhs_binary_dot_precision(values, selector, is_tpu),
   )
+
+
+def _lon_product_inputs(
+    f_lat: jax.Array, is_tpu: bool
+) -> tuple[jax.Array, jax.Array | None, jax.lax.PrecisionLike]:
+  """Prepares latitude-projected rows for the longitude product.
+
+  Longitude weights sum to one, so interpolating the deviations from the zonal
+  mean and adding the mean back gives the same value; with
+  `_TPU_LON_PRECISION` the deviations are contracted at lower precision.
+
+  Args:
+    f_lat: [ny_loc, level, K_pad, n_lon] from `_project_lat_window`.
+    is_tpu: whether the computation targets TPUs.
+
+  Returns:
+    `(rows, mean, precision)`: the operand of the longitude product, the
+    [ny_loc, level, K_pad, 1] mean to add to its result (None if nothing was
+    removed), and the precision of the product.
+  """
+  if (
+      _TPU_LON_PRECISION is None
+      or not is_tpu
+      or f_lat.dtype != jnp.float32
+  ):
+    return (
+        f_lat,
+        None,
+        jax_numpy_utils.resolve_dot_precision(None, f_lat, f_lat),
+    )
+  mean = f_lat.mean(axis=-1, keepdims=True)
+  return f_lat - mean, mean, _TPU_LON_PRECISION
 
 
 def _gather_lat_with_halo(
@@ -2496,6 +2534,8 @@ def _eval_level_block(
     block: _LevelBlock,
     f_lat: jax.Array,
     b_lat: jax.Array | None,
+    f_mean: jax.Array | None = None,
+    lon_precision: jax.lax.PrecisionLike = None,
 ):
   """Interpolates one block of query levels of a channel chunk.
 
@@ -2515,6 +2555,9 @@ def _eval_level_block(
     f_lat: [ny_loc, l_buf, k_pad, n_lon] latitude-projected channel chunk.
     b_lat: [ny_loc, l_buf - 1, k_lim_pad, n_lon] latitude-projected cell
       bounds of the limited channels (None without them).
+    f_mean: [ny_loc, l_buf, k_pad, 1] zonal means that were removed from
+      `f_lat` (`_lon_product_inputs`), or None.
+    lon_precision: precision of the longitude product.
 
   Returns:
     `(values, trilinear)`. `values` is [c_cur, ny_loc, nx_loc] for
@@ -2597,6 +2640,16 @@ def _eval_level_block(
   f_win = lax.dynamic_slice_in_dim(
       f_lat, buf_z_start, block.w_z_blk_size, axis=1
   )
+  mean_win = (
+      None
+      if f_mean is None
+      else lax.dynamic_slice_in_dim(
+          f_mean, buf_z_start, block.w_z_blk_size, axis=1
+      )
+  )
+
+  def _add_mean(x: jax.Array) -> jax.Array:
+    return x if mean_win is None else x + mean_win
 
   val_lin_jci = None
   if c_tri > 0 and plan.need_separate_trilinear:
@@ -2622,10 +2675,14 @@ def _eval_level_block(
   f_patch = f_win.reshape(ny_loc, block.w_z_blk_size * chunk.k_pad, n_lon)
   if block.fuse_gath_blk:
     gathered_lon = jnp.einsum(
-        'jkm,jmi->jki', f_patch, w_lon_mat, precision=ops.dot_prec_f32
+        'jkm,jmi->jki', f_patch, w_lon_mat, precision=lon_precision
     )
     after_z = (
-        gathered_lon.reshape(ny_loc, block.w_z_blk_size, chunk.k_pad, nx_blk)
+        _add_mean(
+            gathered_lon.reshape(
+                ny_loc, block.w_z_blk_size, chunk.k_pad, nx_blk
+            )
+        )
         * w_z_mat[:, :, jnp.newaxis, :]
     ).sum(axis=1)
     val_jci = (
@@ -2644,10 +2701,12 @@ def _eval_level_block(
           'jkm,jmi->jki',
           f_patch_cur,
           w_lon_mat[:, :, s0:s1],
-          precision=ops.dot_prec_f32,
+          precision=lon_precision,
       )
       az_b = (
-          g_b.reshape(ny_loc, block.w_z_blk_size, chunk.k_pad, nx_loc)
+          _add_mean(
+              g_b.reshape(ny_loc, block.w_z_blk_size, chunk.k_pad, nx_loc)
+          )
           * w_z_mat[:, :, jnp.newaxis, s0:s1]
       ).sum(axis=1)
       v_b = (
@@ -2727,6 +2786,11 @@ def _matmul_3d_channel_chunk(
       f_chunk, ops.m_lat_2d, plan.w_lat_size, plan.is_tpu
   )
 
+  # The separate trilinear output reads the projected field itself.
+  f_mean, lon_precision = None, ops.dot_prec_f32
+  if chunk.c_tri == 0 or not plan.need_separate_trilinear:
+    f_lat, f_mean, lon_precision = _lon_product_inputs(f_lat, plan.is_tpu)
+
   b_lat = None
   if chunk.c_lim > 0:
     assert ops.m_lat_cell_2d is not None
@@ -2771,6 +2835,8 @@ def _matmul_3d_channel_chunk(
         block,
         f_lat,
         b_lat,
+        f_mean,
+        lon_precision,
     )
     return (
         jnp.swapaxes(out_0, 1, 2)[:, jnp.newaxis, :, :],
@@ -2789,6 +2855,8 @@ def _matmul_3d_channel_chunk(
           block=block,
           f_lat=f_lat,
           b_lat=b_lat,
+          f_mean=f_mean,
+          lon_precision=lon_precision,
       ),
       ops.k_arr,
       ops.lon_q_t,
@@ -3234,8 +3302,6 @@ def _matmul_3d_wind_and_sigma_dot_local(
       dtype,
   )
 
-  dot_prec_f32 = jax_numpy_utils.resolve_dot_precision(None, wind_buf, wind_buf)
-
   # [ny_loc, level, K_pad, n_lon], see `_project_lat_window`.
   k_w_raw = 3 * w_lat_size
   k_w_pad = _round_to_multiple(k_w_raw, _TPU_SUBLANES)
@@ -3243,6 +3309,13 @@ def _matmul_3d_wind_and_sigma_dot_local(
   k_sd_raw = w_lat_size
   k_sd_pad = _round_to_multiple(k_sd_raw, _TPU_SUBLANES)
   sd_lat = _project_lat_window(sd_buf, m_lat_2d, w_lat_size, is_tpu)
+  wind_lat, wind_mean, lon_precision = _lon_product_inputs(wind_lat, is_tpu)
+  sd_lat, sd_mean, _ = _lon_product_inputs(sd_lat, is_tpu)
+
+  def _add_mean(x, mean, start):
+    if mean is None:
+      return x
+    return x + lax.dynamic_slice_in_dim(mean, start, x.shape[1], axis=1)
 
   lon_q_t = jnp.swapaxes(lon_q, 1, 2)
   sin_lat_q_t = jnp.swapaxes(sin_lat_q, 1, 2)
@@ -3350,10 +3423,16 @@ def _matmul_3d_wind_and_sigma_dot_local(
 
     both_patch = jnp.concatenate([wind_patch, sd_patch], axis=1)
     gathered = jnp.einsum(
-        'jkm,jmi->jki', both_patch, w_lon_mat, precision=dot_prec_f32
+        'jkm,jmi->jki', both_patch, w_lon_mat, precision=lon_precision
     )
     wind_after_z = (
-        gathered[:, :k_wind_flat, :].reshape(ny_loc, w_z_c_blk, k_w_pad, nx_blk)
+        _add_mean(
+            gathered[:, :k_wind_flat, :].reshape(
+                ny_loc, w_z_c_blk, k_w_pad, nx_blk
+            ),
+            wind_mean,
+            win_z_c_start,
+        )
         * w_z_c_mat[:, :, jnp.newaxis, :]
     ).sum(axis=1)
     wind_jci = (
@@ -3361,8 +3440,12 @@ def _matmul_3d_wind_and_sigma_dot_local(
         * w_lat_mat[:, jnp.newaxis, :, :]
     ).sum(axis=2)
     sd_after_z = (
-        gathered[:, k_wind_flat:, :].reshape(
-            ny_loc, w_z_b_blk, k_sd_pad, nx_blk
+        _add_mean(
+            gathered[:, k_wind_flat:, :].reshape(
+                ny_loc, w_z_b_blk, k_sd_pad, nx_blk
+            ),
+            sd_mean,
+            win_z_b_start,
         )
         * w_z_b_mat[:, :, jnp.newaxis, :]
     ).sum(axis=1)
