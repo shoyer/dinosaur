@@ -167,3 +167,7 @@ Now: every x shard all-gathers sources and queries along x, interpolates all lon
 
 One commit on origin/main (1dd01b8). Tests: CPU 223 passed (pallas, sharding, lagrange_interpolation, semi_lagrangian, matmul, x64); chip 24/24 kernel tests (clean1) and 129/129 lagrange_interpolation + semi_lagrangian (clean2). Timings [M clean1]: TL127 L32 9.00 / SETTLS 5.75 / gradient 24.9 ms; TL63 2.38.
 Memory estimate: besides the 24 bisected kernels, every kernel of 16 planned configurations compiled for v5e (sweep2-4), up to windows of 12 at TL255 L137. The rest of the sweep was cut short by this machine's memory.
+
+### 'one-mm' in a full step (mm1, mm2) [M]: dropped
+
+Queries in one transpose and results by the permutation matmul, TL127 L32 w2: values and gradients of a transport are bit-identical on the chip too. Step forward 9.00 against 8.98-9.00 ms, gradient 24.59 against 24.78 ms: below the 0.3 ms that would justify it. The gain of the lone transport (3.34 -> 2.44) does not carry over to the step.
