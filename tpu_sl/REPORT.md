@@ -81,7 +81,7 @@ At TL63 the same limits are 5.3 and 2.7 ms, or 2.3× and 4.5×.
    - Benchmark: a kernel doing only `take_along_axis` on `(8, 128)` float32 blocks, 4.7M per run.
    - Kill it above about 8 ms, or if float32 is rejected.
 
-Also time `method='gather'` once at TL63. I found no TPU timing for it in PR #153's commits or the plan. The only official figure is 4.2M row lookups in [18.1 ms](https://docs.jax.dev/en/latest/pallas/tpu/sparsecore.html), apparently on a TPU 7x.
+Also time `method='gather'` once at TL63. I found no TPU timing for it in PR #153's commits or the plan. The JAX SparseCore docs time 4.2M random lookups of 512-byte rows at 4.05 ms on SparseCore and 18.1 ms for `jnp.take` on the TensorCore ([source](https://docs.jax.dev/en/latest/pallas/tpu/sparsecore.html)), apparently on a TPU 7x. (Corrected: an earlier version gave 18.1 ms as the SparseCore time.)
 
 ## Gaps
 - GitHub API access to `neuralgcm/dinosaur` was denied, so I did not read issues #55 and #145 or the PR discussion. They may contain TPU gather timings.

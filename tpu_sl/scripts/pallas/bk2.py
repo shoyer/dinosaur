@@ -24,4 +24,4 @@ if __name__=='__main__':
   kw=dict(order='cubic',vertical_order='cubic',max_lat_shift=2,max_vertical_shift=2)
   ref=np.asarray(jax.jit(lambda *a: sl.interpolate_3d(a[0],g,*a[1:],z,method='gather',**kw))(F,*q))
   bench('matmul2',lambda F,*q: sl.interpolate_3d(F,g,*q,z,method='matmul',**kw),F,q,ref=ref)
-  for name,k in (('k2',{}),('k2 cap0',dict(cap=0)),('k2 Slon4',dict(Slon=4,cap=20)),('k2 Slon12',dict(Slon=12))): bench(name,lambda F,*q: k2.interp([F],g,*q,[z],**k)[0],F,q,ref=ref,prof=name.replace(' ','_') if name in('k2','k2 cap0') else None)
+  for name,k in (('k2',{}),('k2 cap0',dict(cap=0)),('k2 Slon4',dict(Slon=4,cap=20)),('k2 cap4',dict(cap=4))): bench(name,lambda F,*q: k2.interp([F],g,*q,[z],**k)[0],F,q,ref=ref,prof=name.replace(' ','_') if name in('k2','k2 cap0') else None)

@@ -6,6 +6,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from dinosaur import lagrange_interpolation as li, semi_lagrangian_streamed as st
 ST=st.interpolate
+import caps
 from k1 import lift, unlift
 add=lambda xs: functools.reduce(jnp.add,xs)
 V=(8,128); INTERPRET=False
@@ -135,11 +136,9 @@ def interp_ext(E,g,lon,slat,sig,nodes,*,order='cubic',vorders=('cubic',),Slat=2,
   if cap is None: cap=int((np.sqrt(1-g.nodal_axes[1]**2)*Slon<Slat).sum())//2
   mid=interp_rows(E,g,lon[...,cap:ny-cap],slat[...,cap:ny-cap],sig[...,cap:ny-cap],nodes,order=order,vorders=vorders,Slat=Slat,Sz=Sz,Slon=Slon,NDS=NDS,j0=cap)
   if not cap: return mid
-  lb=li.lat_clamp_bounds(g,Slat,order,jnp.float32); zb=[li.level_clamp_bounds(jnp.asarray(n,jnp.float32),L,Sz,jnp.float32) for n in nodes]; out=[]
-  for a,b in ((0,cap),(ny-cap,ny)):
-    out.append(ST([st.Source(F,jnp.asarray(n,jnp.float32),vo) for F,n,vo in zip(E,nodes,vorders)],g,lon[...,a:b],slat[...,a:b],sig[...,a:b],order=order,
-      lat_bounds=tuple(jnp.asarray(x)[a:b] for x in lb),level_bounds=zb,max_lat_shift=Slat,max_vertical_shift=Sz,first_arrival_row=a,b_len=b_len,lon_precision=cap_prec))
-  return [jnp.concatenate([s,m,n],-1) for s,m,n in zip(out[0],mid,out[1])]
+  rows=np.r_[0:cap,ny-cap:ny]; q=[jnp.concatenate([x[...,:cap],x[...,ny-cap:]],-1) for x in (lon,slat,sig)]
+  out=caps.interpolate(E,g,*q,nodes,rows,order=order,vorders=vorders,Slat=Slat,Sz=Sz,prec=cap_prec)
+  return [jnp.concatenate([c[...,:cap],m,c[...,cap:]],-1) for c,m in zip(out,mid)]
 
 def streamed_patch(slon_per_row=4,**kw):
   """Stand-in for semi_lagrangian_streamed.interpolate that uses the kernel."""
