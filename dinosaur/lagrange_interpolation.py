@@ -593,6 +593,7 @@ def horizontal_stencil(
     include_linear_fractions: bool = False,
     lat_bounds: tuple[Array, Array] | None = None,
     lat_window: CellWindow | None = None,
+    lon_stride: Array | None = None,
 ) -> HorizontalStencil:
   """Computes the horizontal stencil of the queries `(lon, sin_lat)`.
 
@@ -602,6 +603,9 @@ def horizontal_stencil(
   (indices, weights, cells, fractions) belongs to the clamped query.
   `lat_window` (from `latitude_cell_window`) optionally restricts the TPU cell
   lookup to the cells the clamp allows, which gives the same result.
+  `lon_stride` (integers broadcastable against `lon`, divisors of the number of
+  longitudes) is for fields of which only every `lon_stride`-th longitude is
+  kept: longitude indices and cells then refer to the kept nodes.
   """
   offsets = _stencil_offsets(order)
   lon = jnp.asarray(lon)
@@ -625,6 +629,9 @@ def horizontal_stencil(
   lon0 = float(grid.nodal_axes[0][0])
   inv_lon_spacing = n_lon / (2 * np.pi)
   u_lon = (lon - lon0) * inv_lon_spacing
+  if lon_stride is not None:
+    u_lon = u_lon / lon_stride
+    n_lon = n_lon // lon_stride
   lon_cell = jnp.floor(u_lon).astype(jnp.int32)
   alpha_lon = u_lon - lon_cell.astype(u_lon.dtype)
   lon_weights = _uniform_lagrange_weights_tuple(alpha_lon, order)
