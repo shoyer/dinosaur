@@ -1,0 +1,1 @@
+python -m pytest -q -p no:cacheprovider --tb=short dinosaur/primitive_equations_test.py dinosaur/primitive_equations_hybrid_x64_test.py -k "sigma_like_matches or sparse_matches_dense" 2>&1 | grep -E "^SUBF|^FAILED|passed|failed|^E  .*(Assert|Max)"

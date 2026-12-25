@@ -1,0 +1,141 @@
+jobs/sl-prof63/out/TL63_eul/plugins/profile/2026_12_25_06_17_25/a61b4e948602.xplane.pb
+busy 0.872 ms/step over 64 step(s)
+overview: device_duty_cycle_high_confidence_percent=100.0%, device_duty_cycle_percent=100.0%, device_idle_time_percent=0.0%, flop_rate_utilization_relative_to_roofline=0.0%, host_idle_time_percent=100.0%, idle_time_high_confidence_ps=1.13522e+07, memory_bw_utilization_relative_to_hw_limit=0.0%, mxu_utilization_percent=0.0%
+peaks: device_type=TPU v5 Lite, has_merged_vmem=1, hbm_ridge_point=247.449, peak_flop_rate=202700, peak_hbm_bw=762.9, peak_vmem_read_bw=17166.1, peak_vmem_write_bw=5722.05, time_scale_multiplier=1, vmem_read_ridge_point=10.9972, vmem_write_ridge_point=32.9915
+
+== part of the step (from the Python call stack)
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   0.661  75.8  75.8     166    44.22  21.8       927   0.0  Compute  spherical transforms
+   0.107  12.2  88.0      46    15.37   7.6       758   0.0  Compute  vertical implicit solve
+   0.077   8.8  96.8      54    16.11   7.9      2506   0.0 VMEM Write  explicit terms
+   0.021   2.4  99.2       8     0.18   0.1       959   0.0 VMEM Write  filters
+   0.007   0.8 100.0     165     0.25   0.1       984   0.0  Compute  (unattributed)
+
+== HLO category
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   0.616  70.6  70.6     136    52.07  25.7       930   0.0  Compute  convolution fusion
+   0.170  19.5  90.1      73     0.00   0.0       593   0.0 VMEM Write  data formatting
+   0.076   8.8  98.9      68     0.64   0.3      2905   0.0 VMEM Write  loop fusion
+   0.006   0.7  99.6       9     0.00   0.0      1893   0.0 VMEM Write  slice
+   0.003   0.3  99.9       0     0.58   0.3         1   0.0  Compute  while
+   0.000   0.0 100.0      44     0.00   0.0      9121   0.0      HBM  async-start
+   0.000   0.0 100.0      26     0.00   0.0       926   0.0      HBM  copy-start
+   0.000   0.0 100.0      44     0.00   0.0     18978   0.0 VMEM Write  async-done
+   0.000   0.0 100.0      26     0.00   0.0      1634   0.0 VMEM Write  copy-done
+   0.000   0.0 100.0      11     0.00   0.0         0   0.0  Unknown  custom-call
+
+== source line
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   0.207  23.7  23.7      33    29.64  14.6       923   0.0  Compute  spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+   0.189  21.7  45.4      63    64.01  31.6      1032   0.0 VMEM Write  spherical_harmonic.py:481 RealSphericalHarmonics.transform > precise_einsum
+   0.141  16.2  61.5      21    26.07  12.9       726   0.0  Compute  spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+   0.109  12.4  74.0      27    67.56  33.3       702   0.0  Compute  spherical_harmonic.py:473 RealSphericalHarmonics.inverse_transform > precise_einsum
+   0.081   9.2  83.2      30    15.10   7.4       627   0.0 VMEM Write  primitive_equations.py:134 _vertical_matvec_per_wavenumber > precise_einsum
+   0.049   5.6  88.8      16    21.10  10.4      1019   0.0  Compute  primitive_equations.py:129 _vertical_matvec > precise_einsum
+   0.022   2.5  91.3      21     0.00   0.0      3213   0.0 VMEM Write  fourier.py:86 real_basis_derivative > shift
+   0.017   2.0  93.3       6     0.00   0.0       679   0.0 VMEM Write  time_integration.py:945 imex_runge_kutta.<locals>.step_fn
+   0.013   1.5  94.8       9    46.50  22.9      1353   0.0  Compute  jax_numpy_utils.py:206 _dot_cumsum > _single_device_dot_cumsum
+   0.007   0.9  95.7       6     0.43   0.2      3231   0.0 VMEM Write  spherical_harmonic.py:1534 Grid.cos_lat_d_dlat
+   0.007   0.8  96.5       3     0.42   0.2      3170   0.0 VMEM Write  spherical_harmonic.py:1543 Grid.sec_lat_d_dlat_cos2
+   0.007   0.8  97.3       2     1.12   0.6      3132   0.0 VMEM Write  spherical_harmonic.py:1489 Grid.inverse_laplacian
+   0.006   0.7  98.0       7     0.00   0.0      1944   0.0 VMEM Write  spherical_harmonic.py:1543 Grid.sec_lat_d_dlat_cos2 > shift
+   0.004   0.4  98.4       3     2.35   1.2     10241   0.0 VMEM Write  primitive_equations.py:3374 hybrid_vertical_advection
+   0.003   0.4  98.8     165     0.00   0.0      1921   0.0 VMEM Write  (none)
+   0.003   0.4  99.2       0     0.52   0.3        19   0.0  Compute  time_integration.py:1104 repeated.<locals>.f_repeated
+   0.003   0.4  99.6       2     1.16   0.6      2451   0.0 VMEM Read  filtering.py:33 _make_filter_fn.<locals>.<lambda>
+   0.001   0.2  99.7       3     2.93   1.4      6540   0.0 VMEM Write  primitive_equations.py:829 PrimitiveEquationsBase.kinetic_energy_tendency
+   0.001   0.1  99.8       3     2.07   1.0      3978   0.0 VMEM Write  primitive_equations.py:2895 _get_vertical_discretization_coeffs
+   0.001   0.1  99.9       4     0.43   0.2      1318   0.0 VMEM Read  primitive_equations.py:4223 PrimitiveEquationsHybrid.implicit_inverse
+   0.000   0.0  99.9       2     0.43   0.2      1108   0.0 VMEM Write  primitive_equations.py:4141 PrimitiveEquationsHybrid.implicit_terms
+   0.000   0.0 100.0       5     0.25   0.1       884   0.0 VMEM Write  fourier.py:88 real_basis_derivative
+   0.000   0.0 100.0       1     0.00   0.0       554   0.0 VMEM Write  spherical_harmonic.py:1534 Grid.cos_lat_d_dlat > shift
+   0.000   0.0 100.0       3     0.82   0.4      3073   0.0 VMEM Write  primitive_equations.py:3748 PrimitiveEquationsHybrid.nodal_log_pressure_tendency
+   0.000   0.0 100.0       1     0.00   0.0         3   0.0 VMEM Write  primitive_equations.py:3373 hybrid_vertical_advection
+   0.000   0.0 100.0       3     0.50   0.2      5537   0.0 VMEM Write  jax_numpy_utils.py:288 shift > pad_in_dim
+
+== HLO op
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   0.009   1.0   1.0       1    23.15  11.4      1528   0.0  Compute  fusion.1856  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1856 = (f32[65,127]{0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[65,32]{0,1:T(8,128)S(1)} copy-done.39, f32[]{:T(128)S(6)} multiply.259, f32[32,127,65]{2,0,1:T(8,128)
+   0.009   1.0   2.0       1    24.00  11.8      1586   0.0  Compute  fusion.1850  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1850 = (f32[65,127]{0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[65,32]{0,1:T(8,128)S(1)} copy-done.38, f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion.1844, f32[]{:T(128)S
+   0.009   1.0   3.0       1    24.33  12.0      1495   0.0  Compute  fusion.1813  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1813 = (f32[65,127]{0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[65,32]{0,1:T(8,128)S(1)} copy-done.36, f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.765, f32[
+   0.008   0.9   3.9       1    25.74  12.7      1343   0.0  Compute  fusion.1782  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1782 = (f32[65,127]{0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[65,32]{0,1:T(8,128)S(1)} get-tuple-element.1032, f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion.1778, f32[
+   0.008   0.9   4.8       1    50.99  25.2      1131   0.0  Compute  fusion.1801  [spherical transforms] spherical_harmonic.py:473 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            fusion.1801 = (f32[128,64]{0,1:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}, f32[128,64]{0,1:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}) fusion(f32[32,128,64]{1,2,0:T(8,128)S(1)} get
+   0.008   0.9   5.7       1    52.40  25.8      1162   0.0  Compute  fusion.1836  [spherical transforms] spherical_harmonic.py:473 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            fusion.1836 = (f32[128,64]{0,1:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}, f32[128,64]{0,1:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}) fusion(f32[32,128,64]{1,2,0:T(8,128)S(1)} get
+   0.008   0.9   6.6       1    27.12  13.4      1411   0.0  Compute  fusion.1866  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1866 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.930, f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.773, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,6
+   0.008   0.9   7.5       1    53.74  26.5      1192   0.0  Compute  fusion.1769  [spherical transforms] spherical_harmonic.py:473 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            fusion.1769 = (f32[128,64]{0,1:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}, f32[128,64]{0,1:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}, f32[32,128,64]{1,2,0:T(8,128)S(1)}) fusion(f32[32,128,64]{1,2,0:T(8,128)S(1)} get
+   0.007   0.9   8.3       1    27.51  13.6      1179   0.0  Compute  fusion.1776  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1776 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[127,32,65]{2,1,0:T(8,128)S(1)} fusion.1764, f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.706, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,64]{2,0,1:T
+   0.007   0.8   9.2       1    27.80  13.7       675   0.0  Compute  convolution_bitcast_fusion.149  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.149 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[65,127,32]{0,2,1:T(8,128)S(1)} copy.750, f32[65,127,32]{0,2,1:T(8,128)S(1)} copy.751, f32[65
+   0.007   0.8  10.0       1    28.48  14.1      1086   0.0  Compute  fusion.1825  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1825 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.745, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,64]{2,0,1:T(8,128)S(1)} bitcast.1553, f32[32,127,64]{2,0,1:
+   0.007   0.8  10.8       1    28.48  14.1      1086   0.0  Compute  fusion.1790  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1790 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.722, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,64]{2,0,1:T(8,128)S(1)} bitcast.1552, f32[32,127,64]{2,0,1:
+   0.007   0.8  11.6       1    28.59  14.1      1110   0.0  Compute  multiply_bitcast_fusion.16  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            multiply_bitcast_fusion.16 = (f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[127,32,65]{2,1,0:T(8,128)S(1)} fusion.1814, f
+   0.007   0.8  12.5       1    28.58  14.1       694   0.0  Compute  convolution_bitcast_fusion.131  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.131 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[65,127,32]{0,2,1:T(8,128)S(1)} copy.727, f32[65,127,32]{0,2,1:T(8,128)S(1)} copy.728, f32[65
+   0.007   0.8  13.3       1    29.06  14.3       562   0.0  Compute  convolution_bitcast_fusion.113  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.113 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.928, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation
+   0.007   0.8  14.1       1    29.21  14.4       565   0.0  Compute  convolution_bitcast_fusion.116  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.116 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.927, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation
+   0.007   0.8  14.8       1    29.48  14.5      1145   0.0  Compute  multiply_bitcast_fusion.17  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            multiply_bitcast_fusion.17 = (f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[127,32,65]{2,1,0:T(8,128)S(1)} fusion.1853, f
+   0.007   0.8  15.6       1    29.48  14.5      1145   0.0  Compute  multiply_bitcast_fusion.15  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            multiply_bitcast_fusion.15 = (f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[127,32,65]{2,1,0:T(8,128)S(1)} fusion.1779, f
+   0.007   0.8  16.4       1    29.59  14.6       853   0.0  Compute  convolution_bitcast_fusion.151  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.151 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.926, f32[32,127,65]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  17.2       1    29.59  14.6       853   0.0  Compute  convolution_bitcast_fusion.144  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.144 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.930, f32[32,127,65]{2,0,1:T(8,128)S(1)} fus
+   0.007   0.8  18.0       1    29.50  14.6       711   0.0  Compute  convolution_bitcast_fusion.133  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.133 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.926, f32[32,127,65]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  18.8       1    29.50  14.6       711   0.0  Compute  convolution_bitcast_fusion.126  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.126 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.930, f32[32,127,65]{2,0,1:T(8,128)S(1)} fus
+   0.007   0.8  19.6       1    29.77  14.7       994   0.0  Compute  convolution_bitcast_fusion.110  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.110 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,64]{2,0,1:T(8,128)S(1)} get-tuple-element.681, f32[32,127,64]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  20.4       1    29.77  14.7       994   0.0  Compute  convolution_bitcast_fusion.129  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.129 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,64]{2,0,1:T(8,128)S(1)} get-tuple-element.740, f32[32,127,64]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  21.2       1    29.77  14.7       994   0.0  Compute  convolution_bitcast_fusion.147  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.147 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,127,64]{2,0,1:T(8,128)S(1)} get-tuple-element.802, f32[32,127,64]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  21.9       1    30.19  14.9      1010   0.0  Compute  convolution_bitcast_fusion.130  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.130 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,126,65]{2,0,1:T(8,128)S(1)} get-tuple-element.744, f32[32,126,65]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  22.7       1    30.19  14.9      1010   0.0  Compute  convolution_bitcast_fusion.148  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.148 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,126,65]{2,0,1:T(8,128)S(1)} get-tuple-element.806, f32[32,126,65]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  23.5       1    30.19  14.9      1010   0.0  Compute  convolution_bitcast_fusion.111  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.111 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007, f32[32,126,65]{2,0,1:T(8,128)S(1)} get-tuple-element.685, f32[32,126,65]{2,0,1:T(8,128)S(1)} get
+   0.007   0.8  24.3       1    30.03  14.8       581   0.0  Compute  convolution_bitcast_fusion.115  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.115 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.930, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation
+   0.007   0.8  25.0       1    30.03  14.8       581   0.0  Compute  convolution_bitcast_fusion.117  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.117 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,65]{2,0,1:T(8,128)S(1)} get-tuple-element.926, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation
+   0.007   0.8  25.8       1    30.04  14.8       581   0.0  Compute  convolution_bitcast_fusion.150  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.150 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[65,127,32]{0,2,1:T(8,128)S(1)} get-tuple-element.786, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation
+   0.007   0.8  26.6       1    30.04  14.8       581   0.0  Compute  convolution_bitcast_fusion.132  [spherical transforms] spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+                                                            convolution_bitcast_fusion.132 = f32[32,127,64]{2,0,1:T(8,128)S(1)} fusion(f32[65,127,32]{0,2,1:T(8,128)S(1)} get-tuple-element.754, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation
+   0.007   0.8  27.4       1    30.55  15.1       590   0.0  Compute  convolution_bitcast_fusion.119  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            convolution_bitcast_fusion.119 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.709, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.198.clone.1
+   0.007   0.8  28.1       1    30.57  15.1       591   0.0  Compute  fusion.1853  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            fusion.1853 = f32[127,32,65]{2,1,0:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.759, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.1085.clone.1
+   0.007   0.8  28.9       1    30.58  15.1       591   0.0  Compute  convolution_bitcast_fusion.125  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            convolution_bitcast_fusion.125 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.723, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.163.clone.1
+   0.006   0.7  29.6       1    16.45   8.1      1672   0.0  Compute  fusion.1818  [explicit terms] primitive_equations.py:129 _vertical_matvec > precise_einsum
+                                                            fusion.1818 = (f32[65,127]{0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}, f32[32,127,65]{2,0,1:T(8,128)S(1)}) fusion(f32[65,32]{0,1:T(8,128)S(1)} copy-done.37, f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion.1778, f32[32,127,65]
+   0.006   0.7  30.4       1    31.58  15.6       610   0.0  Compute  convolution_bitcast_fusion.123  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            convolution_bitcast_fusion.123 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.713, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.189.clone.1
+   0.006   0.7  31.1       1    31.60  15.6       611   0.0  Compute  convolution_bitcast_fusion.135  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            convolution_bitcast_fusion.135 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.731, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.183.clone.1
+   0.006   0.7  31.8       1    31.60  15.6       611   0.0  Compute  convolution_bitcast_fusion.153  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            convolution_bitcast_fusion.153 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.754, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.171.clone.1
+   0.006   0.7  32.6       1    31.65  15.6       612   0.0  Compute  convolution_bitcast_fusion.143  [spherical transforms] spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+                                                            convolution_bitcast_fusion.143 = f32[32,127,65]{2,0,1:T(8,128)S(1)} fusion(f32[32,127,64]{2,0,1:T(8,128)S(1)} copy.746, f32[127,64,65]{2,1,0:T(8,128)S(1)} get-tuple-element.1007), kind=kOutput, calls=fused_computation.161.clone.1
+
+perf_counters: not available in this profile
+
+utilization_viewer: not available in this profile

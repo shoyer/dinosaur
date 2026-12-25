@@ -1,0 +1,164 @@
+jobs/sl-prof63/out/TL63_lin2/plugins/profile/2026_12_25_06_17_57/a61b4e948602.xplane.pb
+busy 3.579 ms/step over 8 step(s)
+overview: device_duty_cycle_high_confidence_percent=99.9%, device_duty_cycle_percent=99.9%, device_idle_time_percent=0.0%, flop_rate_utilization_relative_to_roofline=0.0%, host_idle_time_percent=100.0%, idle_time_high_confidence_ps=2.82962e+07, memory_bw_utilization_relative_to_hw_limit=0.0%, mxu_utilization_percent=0.0%
+peaks: device_type=TPU v5 Lite, has_merged_vmem=1, hbm_ridge_point=247.449, peak_flop_rate=202700, peak_hbm_bw=762.9, peak_vmem_read_bw=17166.1, peak_vmem_write_bw=5722.05, time_scale_multiplier=1, vmem_read_ridge_point=10.9972, vmem_write_ridge_point=32.9915
+
+== part of the step (from the Python call stack)
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   2.060  57.6  57.6    1323   110.50  54.5      1021   0.0  Compute  transport interp
+   0.744  20.8  78.3     861    67.37  33.2      1236   0.0  Compute  departure: midpoint interp
+   0.486  13.6  91.9     146    37.74  18.6       951   0.0  Compute  spherical transforms
+   0.106   3.0  94.9      66     6.74   3.3       187   0.0  Compute  ln(ps) 2-D interp
+   0.048   1.3  96.2      16    21.82  10.8      1159   0.0  Compute  vertical implicit solve
+   0.045   1.3  97.5      29    16.12   8.0      1961   0.0 VMEM Write  explicit terms
+   0.033   0.9  98.4     682     0.34   0.2      3084   0.0 VMEM Write  (unattributed)
+   0.026   0.7  99.1      14     2.39   1.2      3968   0.0 VMEM Write  transport: other
+   0.017   0.5  99.6       7     0.32   0.2       931   0.0 VMEM Write  filters
+   0.015   0.4 100.0      29     1.90   0.9      4386   0.0 VMEM Write  departure: other
+
+== HLO category
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   2.337  65.3  65.3     264   127.28  62.8       629   0.0  Compute  convolution fusion
+   0.859  24.0  89.3    1798     1.07   0.5      2109   0.0 VMEM Write  loop fusion
+   0.273   7.6  96.9     564     0.00   0.0      1509   0.0 VMEM Write  data formatting
+   0.058   1.6  98.6       3     5.20   2.6         1   0.0  Compute  while
+   0.030   0.8  99.4      70     0.00   0.0      5270   0.0 VMEM Write  slice
+   0.006   0.2  99.6       3     0.00   0.0         0   0.0 VMEM Write  pad
+   0.005   0.1  99.7      14     0.00   0.0       318   0.0 VMEM Write  reverse
+   0.003   0.1  99.8      73     0.00   0.0      4134   0.0 VMEM Write  async-done
+   0.003   0.1  99.9     140     0.00   0.0      5013   0.0 VMEM Write  copy-done
+   0.002   0.1  99.9       6     0.00   0.0      1933   0.0 VMEM Write  broadcast
+   0.002   0.0 100.0       5     0.00   0.0      3712   0.0 VMEM Write  non-fusion elementwise
+   0.001   0.0 100.0     140     0.00   0.0     35055   0.0      HBM  copy-start
+   0.000   0.0 100.0      73     0.00   0.0     35335   0.0      HBM  async-start
+   0.000   0.0 100.0      19     0.00   0.0         0   0.0  Unknown  custom-call
+
+== source line
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   1.219  34.1  34.1      32   167.07  82.4       618   0.0  Compute  semi_lagrangian_matmul.py:2624 _eval_level_block
+   0.321   9.0  43.0      16   150.97  74.5       559   0.0  Compute  semi_lagrangian_matmul.py:3352 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.228   6.4  49.4     230     0.73   0.4      1040   0.0 VMEM Write  lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+   0.145   4.0  53.4      33    21.04  10.4       611   0.0  Compute  spherical_harmonic.py:482 RealSphericalHarmonics.transform > precise_einsum
+   0.125   3.5  56.9      32     1.97   1.0      4620   0.0 VMEM Read  semi_lagrangian_matmul.py:2630 _eval_level_block
+   0.117   3.3  60.2      18    26.09  12.9       557   0.0  Compute  spherical_harmonic.py:470 RealSphericalHarmonics.inverse_transform > precise_einsum
+   0.115   3.2  63.4      68    33.75  16.7       761   0.0  Compute  lagrange_interpolation.py:563 horizontal_stencil
+   0.097   2.7  66.1       4   194.98  96.2      1030   0.0  Compute  semi_lagrangian_matmul.py:422 _select_last_axis
+   0.093   2.6  68.7      36    65.38  32.3      1025   0.0 VMEM Write  spherical_harmonic.py:481 RealSphericalHarmonics.transform > precise_einsum
+   0.092   2.6  71.3      23    66.23  32.7       719   0.0  Compute  spherical_harmonic.py:473 RealSphericalHarmonics.inverse_transform > precise_einsum
+   0.090   2.5  73.8       4     4.27   2.1        35   0.0  Compute  semi_lagrangian_matmul.py:838 _matmul_2d_local.<locals>._eval_chunk
+   0.081   2.3  76.1      80    15.38   7.6       594   0.0  Compute  lagrange_interpolation.py:819 vertical_stencil
+   0.076   2.1  78.2     115     1.11   0.5      1122   0.0 VMEM Write  lagrange_interpolation.py:436 _tpu_step_diff_one_hot
+   0.074   2.1  80.2     211     3.95   1.9       200   0.0  Compute  semi_lagrangian_matmul.py:2263 _scan_level_blocks
+   0.060   1.7  81.9      32     0.00   0.0         0   0.0 VMEM Write  semi_lagrangian_matmul.py:2597 _eval_level_block
+   0.043   1.2  83.1      34    16.15   8.0       609   0.0  Compute  lagrange_interpolation.py:544 horizontal_stencil
+   0.041   1.1  84.2      32     0.87   0.4      2335   0.0 VMEM Read  semi_lagrangian_matmul.py:2636 _eval_level_block
+   0.039   1.1  85.3      32     0.00   0.0      2002   0.0 VMEM Write  semi_lagrangian_matmul.py:3344 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.037   1.0  86.4      11     0.31   0.2      1480   0.0 VMEM Write  spherical_harmonic.py:1618 get_cos_lat_vector.<locals>.<lambda>
+   0.031   0.9  87.2       9    26.48  13.1      1071   0.0  Compute  primitive_equations.py:134 _vertical_matvec_per_wavenumber > precise_einsum
+   0.030   0.8  88.1     128     2.86   1.4      3062   0.0 VMEM Write  semi_lagrangian_matmul.py:332 _weighted_window_one_hot
+   0.027   0.8  88.8     682     0.00   0.0      3737   0.0 VMEM Write  (none)
+   0.024   0.7  89.5      64     0.00   0.0         0   0.0      HBM  semi_lagrangian_matmul.py:2549 _eval_level_block.<locals>.<genexpr>
+   0.023   0.6  90.1      64     0.00   0.0         0   0.0      HBM  semi_lagrangian_matmul.py:3298 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.021   0.6  90.7      16     1.84   0.9      4799   0.0 VMEM Read  semi_lagrangian_matmul.py:3358 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.019   0.5  91.2       6    26.98  13.3      1820   0.0  Compute  primitive_equations.py:129 _vertical_matvec > precise_einsum
+   0.019   0.5  91.8      32     0.00   0.0      2017   0.0 VMEM Write  semi_lagrangian_matmul.py:3348 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.018   0.5  92.3      16     0.00   0.0      8587   0.0 VMEM Write  semi_lagrangian_matmul.py:3356 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.018   0.5  92.8      64     0.00   0.0      1940   0.0 VMEM Write  semi_lagrangian_matmul.py:2689 _eval_level_block
+   0.017   0.5  93.3     112     0.66   0.3       741   0.0 VMEM Write  semi_lagrangian_matmul.py:338 _weighted_window_one_hot.<locals>.<genexpr>
+   0.013   0.4  93.6     176     0.17   0.1       564   0.0 VMEM Write  lagrange_interpolation.py:804 vertical_stencil
+   0.012   0.3  94.0      51     0.33   0.2       489   0.0 VMEM Write  lagrange_interpolation.py:506 horizontal_stencil
+   0.010   0.3  94.3      18     0.00   0.0      6133   0.0 VMEM Write  fourier.py:86 real_basis_derivative > shift
+   0.010   0.3  94.5       4     2.75   1.4      3712   0.0 VMEM Read  semi_lagrangian.py:196 parallel_transport
+   0.010   0.3  94.8       3     0.49   0.2       917   0.0 VMEM Write  semi_lagrangian.py:117 cartesian_to_lon_sin_lat
+   0.009   0.3  95.1      16     0.00   0.0      2509   0.0 VMEM Write  semi_lagrangian_matmul.py:3360 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+   0.009   0.3  95.3       6     1.26   0.6      5353   0.0 VMEM Write  semi_lagrangian_matmul.py:1923 _project_lat_window
+   0.009   0.3  95.6      32     1.16   0.6      2815   0.0 VMEM Write  lagrange_interpolation.py:571 horizontal_stencil
+   0.009   0.3  95.8       7     0.00   0.0      2870   0.0 VMEM Write  lagrange_interpolation.py:404 extend_with_pole_halo
+   0.009   0.2  96.1       6    46.43  22.9      1351   0.0  Compute  jax_numpy_utils.py:206 _dot_cumsum > _single_device_dot_cumsum
+
+== HLO op
+ ms/step     %  cum%   calls  TFLOP/s %peak HBM GiB/s  DMA%    bound  name
+   0.670  18.7  18.7      16   168.91  83.3       624   0.0  Compute  fusion.1913  [transport interp] semi_lagrangian_matmul.py:2624 _eval_level_block
+                                                            fusion.1913 = f32[64,280,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,280,128]{2,1,0:T(8,128)S(1)} bitcast.2609, f32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2264, s32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2265, f32[64,256]{1,0
+   0.549  15.4  34.1      16   164.83  81.3       611   0.0  Compute  fusion.1868  [transport interp] semi_lagrangian_matmul.py:2624 _eval_level_block
+                                                            fusion.1868 = f32[64,224,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,224,128]{2,1,0:T(8,128)S(1)} bitcast.2610, f32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2195, s32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2196, f32[64,256]{1,0
+   0.321   9.0  43.0      16   150.97  74.5       559   0.0  Compute  fusion.1893  [departure: midpoint interp] semi_lagrangian_matmul.py:3352 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+                                                            fusion.1893 = f32[64,120,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2235, s32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2236, f32[64,256]{1,0:T(8,128)S(1)} get-tuple-element.2237, s32[64,256]
+   0.073   2.0  45.1      16     1.87   0.9      4379   0.0 VMEM Read  multiply_reduce_fusion.69  [transport interp] semi_lagrangian_matmul.py:2630 _eval_level_block
+                                                            multiply_reduce_fusion.69 = f32[64,40,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,7,40,256]{3,2,1,0:T(8,128)S(1)} bitcast.2607, f32[64,7,256]{2,1,0:T(8,128)S(1)} select_add_fusion.26), kind=kLoop, calls=fused_computation.291.clone.1
+   0.052   1.4  46.5      16     2.11   1.0      4960   0.0 VMEM Read  multiply_reduce_fusion.66  [transport interp] semi_lagrangian_matmul.py:2630 _eval_level_block
+                                                            multiply_reduce_fusion.66 = f32[64,32,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,7,32,256]{3,2,1,0:T(8,128)S(1)} bitcast.2608, f32[64,7,256]{2,1,0:T(8,128)S(1)} select_add_fusion.21), kind=kLoop, calls=fused_computation.157.clone.1
+   0.049   1.4  47.9      16    38.59  19.0       508   0.0  Compute  fusion.1923  [transport interp] lagrange_interpolation.py:563 horizontal_stencil
+                                                            fusion.1923 = f32[64,256,9]{1,2,0:T(8,128)S(1)} fusion(f32[65,9,1]{0,1,2:T(8,128)S(1)} get-tuple-element.2484, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2280, pred[64,256,63]{1,2,0:T(8,128)(4,1)S(1)} fusion.1922, p
+   0.049   1.4  49.2      16    38.59  19.0       508   0.0  Compute  fusion.1878  [transport interp] lagrange_interpolation.py:563 horizontal_stencil
+                                                            fusion.1878 = f32[64,256,9]{1,2,0:T(8,128)S(1)} fusion(f32[65,9,1]{0,1,2:T(8,128)S(1)} get-tuple-element.2346, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2211, pred[64,256,63]{1,2,0:T(8,128)(4,1)S(1)} fusion.1877, p
+   0.046   1.3  50.5      16     0.74   0.4      1031   0.0 VMEM Write  fusion.1890  [departure: midpoint interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1890 = pred[64,256,65]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,66]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.25), kind=kLoop, calls=fused_computation.20.clone.1
+   0.043   1.2  51.7       1   198.90  98.1      1029   0.0  Compute  fusion.1813  [transport interp] semi_lagrangian_matmul.py:422 _select_last_axis
+                                                            fusion.1813 = f32[64,8,160,128]{3,1,2,0:T(8,128)S(1)} fusion(f32[160,128,68,1]{1,2,0,3:T(8,128)S(1)} bitcast.2645, s32[64,8]{1,0:T(8,128)S(1)} copy-done.48), kind=kOutput, calls=fused_computation.1110.clone.1
+   0.041   1.1  52.9      16     0.81   0.4      1132   0.0 VMEM Write  fusion.1922  [transport interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1922 = pred[64,256,63]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,64]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.29), kind=kLoop, calls=fused_computation.316.clone.1
+   0.041   1.1  54.0      16     0.81   0.4      1132   0.0 VMEM Write  fusion.1877  [transport interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1877 = pred[64,256,63]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,64]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.24), kind=kLoop, calls=fused_computation.182.clone.1
+   0.041   1.1  55.1      16    16.44   8.1       475   0.0  Compute  fusion.1891  [departure: midpoint interp] lagrange_interpolation.py:544 horizontal_stencil
+                                                            fusion.1891 = f32[64,256,3]{1,2,0:T(4,128)S(1)} fusion(f32[67,3,1]{0,1,2:T(4,128)S(1)} get-tuple-element.2411, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2229, pred[64,256,65]{1,2,0:T(8,128)(4,1)S(1)} fusion.1890, p
+   0.037   1.0  56.2       1   186.91  92.2       967   0.0  Compute  fusion.1765  [transport interp] semi_lagrangian_matmul.py:422 _select_last_axis
+                                                            fusion.1765 = f32[64,8,128,128]{3,1,2,0:T(8,128)S(1)} fusion(f32[128,128,68]{1,0,2:T(8,128)S(1)} bitcast.2646, s32[64,8]{1,0:T(8,128)S(1)} iota_add_fusion.8), kind=kOutput, calls=fused_computation.434.clone.1
+   0.034   1.0  57.1      16     0.00   0.0         0   0.0 VMEM Write  constant_dynamic-slice_fusion.29  [transport interp] semi_lagrangian_matmul.py:2597 _eval_level_block
+                                                            constant_dynamic-slice_fusion.29 = f32[64,7,32,128]{3,2,1,0:T(8,128)S(1)} fusion(f32[64,32,32,128]{3,2,1,0:T(8,128)S(1)} get-tuple-element.2336, s32[]{:T(128)} bitcast.2538), kind=kLoop, calls=fused_computation.276.clone.1
+   0.031   0.9  58.0      16     0.00   0.0      2533   0.0 VMEM Write  copy.1378  [departure: midpoint interp] semi_lagrangian_matmul.py:3344 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+                                                            copy.1378 = f32[64,5,16,128]{3,2,1,0:T(8,128)S(1)} copy(f32[64,5,16,128]{3,0,2,1:T(8,128)S(1)} constant_dynamic-slice_fusion.33)
+   0.031   0.9  58.8       1     3.67   1.8        25   0.0  Compute  fusion.1853  [ln(ps) 2-D interp] semi_lagrangian_matmul.py:838 _matmul_2d_local.<locals>._eval_chunk
+                                                            fusion.1853 = f32[64,128]{1,0:T(8,128)S(1)} fusion(f32[128,8,64]{0,1,2:T(8,128)S(1)} fusion.1838, f32[64,128]{1,0:T(8,128)S(1)} get-tuple-element.2162, s32[64,128]{1,0:T(8,128)S(1)} get-tuple-element.2163, f32[64,128]{1,0:T(8,128)
+   0.031   0.9  59.7       1     3.69   1.8        25   0.0  Compute  fusion.1777  [ln(ps) 2-D interp] semi_lagrangian_matmul.py:838 _matmul_2d_local.<locals>._eval_chunk
+                                                            fusion.1777 = f32[64,128]{1,0:T(8,128)S(1)} fusion(f32[128,8,64]{0,1,2:T(8,128)S(1)} fusion.1770, f32[64,128]{1,0:T(8,128)S(1)} get-tuple-element.2020, s32[64,128]{1,0:T(8,128)S(1)} get-tuple-element.2021, f32[64,128]{1,0:T(8,128)
+   0.028   0.8  60.5       1     5.57   2.7        30   0.0  Compute  fusion.1844  [ln(ps) 2-D interp] semi_lagrangian_matmul.py:838 _matmul_2d_local.<locals>._eval_chunk
+                                                            fusion.1844 = f32[64,128,12]{1,2,0:T(8,128)S(1)} fusion(f32[64,128,12]{1,2,0:T(8,128)S(1)} copy.1349, f32[64,128]{1,0:T(8,128)S(1)} get-tuple-element.2152, s32[64,128]{1,0:T(8,128)S(1)} fusion.1843, f32[64,128]{1,0:T(8,128)S(1)} g
+   0.026   0.7  61.2      16     0.00   0.0         0   0.0 VMEM Write  constant_dynamic-slice_fusion.36  [transport interp] semi_lagrangian_matmul.py:2597 _eval_level_block
+                                                            constant_dynamic-slice_fusion.36 = f32[64,7,40,128]{3,2,1,0:T(8,128)S(1)} fusion(f32[64,32,40,128]{3,2,1,0:T(8,128)S(1)} get-tuple-element.2474, s32[]{:T(128)} bitcast.2598), kind=kLoop, calls=fused_computation.410.clone.1
+   0.024   0.7  61.9       1     4.14   2.0         1   0.0  Compute  while.65  [departure: midpoint interp] semi_lagrangian_matmul.py:2263 _scan_level_blocks
+                                                            while.65 = (s32[]{:T(128)}, f32[16,2,4,64,128]{4,3,1,0,2:T(8,128)S(1)}, s32[16,2]{0,1:T(2,128)S(1)}, f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}, f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}, /*index=5*/f32[16,2,64,128]{3,2,1,0:T(8,128)}, f3
+   0.022   0.6  62.5      16     0.91   0.5      2405   0.0 VMEM Read  fusion.1925  [transport interp] semi_lagrangian_matmul.py:2636 _eval_level_block
+                                                            fusion.1925 = f32[64,5,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,40,256]{2,1,0:T(8,128)S(1)} multiply_reduce_fusion.69, f32[64,8,256]{2,1,0:T(8,128)S(1)} select_add_fusion.27), kind=kLoop, calls=fused_computation.318.clone.1
+   0.021   0.6  63.1      16     1.84   0.9      4799   0.0 VMEM Read  multiply_reduce_fusion.67  [departure: midpoint interp] semi_lagrangian_matmul.py:3358 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+                                                            multiply_reduce_fusion.67 = f32[64,16,256]{2,1,0:T(8,128)S(1)} fusion(f32[64,5,16,256]{3,2,1,0:T(8,128)S(1)} bitcast.2611, f32[64,5,256]{2,1,0:T(8,128)S(1)} select_add_fusion.25), kind=kLoop, calls=fused_computation.18.clone.1
+   0.021   0.6  63.6      16    15.05   7.4       512   0.0  Compute  fusion.1918  [transport interp] lagrange_interpolation.py:819 vertical_stencil
+                                                            fusion.1918 = f32[64,256,3]{1,2,0:T(4,128)S(1)} fusion(f32[31,3,1]{0,1,2:T(4,128)S(1)} get-tuple-element.2480, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2272, pred[64,256,29]{1,2,0:T(8,128)(4,1)S(1)} fusion.1917, p
+   0.021   0.6  64.2      16    15.06   7.4       512   0.0  Compute  fusion.1873  [transport interp] lagrange_interpolation.py:819 vertical_stencil
+                                                            fusion.1873 = f32[64,256,3]{1,2,0:T(4,128)S(1)} fusion(f32[31,3,1]{0,1,2:T(4,128)S(1)} get-tuple-element.2342, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2203, pred[64,256,29]{1,2,0:T(8,128)(4,1)S(1)} fusion.1872, p
+   0.021   0.6  64.8      16    15.06   7.4       512   0.0  Compute  fusion.1904  [departure: midpoint interp] lagrange_interpolation.py:819 vertical_stencil
+                                                            fusion.1904 = f32[64,256,3]{1,2,0:T(4,128)S(1)} fusion(f32[31,3,1]{0,1,2:T(4,128)S(1)} get-tuple-element.2426, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2248, pred[64,256,29]{1,2,0:T(8,128)(4,1)S(1)} fusion.1903, p
+   0.019   0.5  65.3      16     0.83   0.4      2257   0.0 VMEM Read  fusion.1880  [transport interp] semi_lagrangian_matmul.py:2636 _eval_level_block
+                                                            fusion.1880 = f32[64,4,256]{2,1,0:T(4,128)S(1)} fusion(f32[64,32,256]{2,1,0:T(8,128)S(1)} multiply_reduce_fusion.66, f32[64,8,256]{2,1,0:T(8,128)S(1)} select_add_fusion.22), kind=kLoop, calls=fused_computation.184.clone.1
+   0.019   0.5  65.8      16    17.10   8.4       576   0.0  Compute  fusion.1900  [departure: midpoint interp] lagrange_interpolation.py:819 vertical_stencil
+                                                            fusion.1900 = f32[64,256,3]{1,2,0:T(4,128)S(1)} fusion(f32[32,3,1]{0,1,2:T(4,128)S(1)} get-tuple-element.2420, pred[64,256,1]{1,2,0:T(4,128)(4,1)S(1)} get-tuple-element.2240, pred[64,256,30]{1,2,0:T(8,128)(4,1)S(1)} fusion.1899, p
+   0.018   0.5  66.3      16     0.00   0.0      8587   0.0 VMEM Write  slice.2160  [departure: midpoint interp] semi_lagrangian_matmul.py:3356 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+                                                            slice.2160 = f32[64,80,256]{2,1,0:T(8,128)S(1)} slice(f32[64,120,256]{2,1,0:T(8,128)S(1)} fusion.1893), slice={[0:64], [0:80], [0:256]}
+   0.017   0.5  66.8      16     0.90   0.4      1258   0.0 VMEM Write  fusion.1899  [departure: midpoint interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1899 = pred[64,256,30]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,31]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.26), kind=kLoop, calls=fused_computation.40.clone.1
+   0.017   0.5  67.3      16     0.87   0.4      1216   0.0 VMEM Write  fusion.1872  [transport interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1872 = pred[64,256,29]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,30]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.23), kind=kLoop, calls=fused_computation.187.clone.1
+   0.017   0.5  67.8      16     0.87   0.4      1216   0.0 VMEM Write  fusion.1903  [departure: midpoint interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1903 = pred[64,256,29]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,30]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.27), kind=kLoop, calls=fused_computation.42.clone.1
+   0.017   0.5  68.3      16     0.87   0.4      1216   0.0 VMEM Write  fusion.1917  [transport interp] lagrange_interpolation.py:441 _tpu_step_diff_one_hot
+                                                            fusion.1917 = pred[64,256,29]{1,2,0:T(8,128)(4,1)S(1)} fusion(pred[64,256,30]{1,2,0:T(8,128)(4,1)S(1)} broadcast_compare_fusion.28), kind=kLoop, calls=fused_computation.321.clone.1
+   0.016   0.5  68.7       1     6.98   3.4         0   0.0  Compute  while.67  [transport interp] semi_lagrangian_matmul.py:2263 _scan_level_blocks
+                                                            while.67 = (s32[]{:T(128)}, f32[16,2,5,64,128]{4,3,1,0,2:T(8,128)S(1)}, s32[16,2]{0,1:T(2,128)S(1)}, f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}, f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}, /*index=5*/f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}
+   0.016   0.4  69.2      16     1.10   0.5      1085   0.0 VMEM Write  broadcast_compare_fusion.25  [departure: midpoint interp] lagrange_interpolation.py:436 _tpu_step_diff_one_hot
+                                                            broadcast_compare_fusion.25 = pred[64,256,66]{1,2,0:T(8,128)(4,1)S(1)} fusion(f32[66]{0:T(128)S(1)} get-tuple-element.2412, f32[64,256]{1,0:T(8,128)S(1)} fusion.1889), kind=kLoop, calls=fused_computation.38.clone.1
+   0.015   0.4  69.6      16     0.00   0.0      2522   0.0 VMEM Write  copy.1377  [departure: midpoint interp] semi_lagrangian_matmul.py:3348 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+                                                            copy.1377 = f32[64,5,8,128]{3,2,1,0:T(8,128)S(1)} copy(f32[64,5,8,128]{3,0,1,2:T(8,128)S(1)} constant_dynamic-slice_fusion.32)
+   0.014   0.4  70.0      16     1.19   0.6      1182   0.0 VMEM Write  broadcast_compare_fusion.29  [transport interp] lagrange_interpolation.py:436 _tpu_step_diff_one_hot
+                                                            broadcast_compare_fusion.29 = pred[64,256,64]{1,2,0:T(8,128)(4,1)S(1)} fusion(f32[64]{0:T(128)S(1)} get-tuple-element.2485, f32[64,256]{1,0:T(8,128)S(1)} fusion.1921), kind=kLoop, calls=fused_computation.319.clone.1
+   0.014   0.4  70.4      16     1.19   0.6      1182   0.0 VMEM Write  broadcast_compare_fusion.24  [transport interp] lagrange_interpolation.py:436 _tpu_step_diff_one_hot
+                                                            broadcast_compare_fusion.24 = pred[64,256,64]{1,2,0:T(8,128)(4,1)S(1)} fusion(f32[64]{0:T(128)S(1)} get-tuple-element.2347, f32[64,256]{1,0:T(8,128)S(1)} fusion.1876), kind=kLoop, calls=fused_computation.185.clone.1
+   0.013   0.4  70.8       1   203.90 100.6      1178   0.0  Compute  convolution_bitcast_fusion.71  [transport interp] semi_lagrangian_matmul.py:422 _select_last_axis
+                                                            convolution_bitcast_fusion.71 = f32[64,96,4,128]{3,0,1,2:T(8,128)S(1)} fusion(f32[96,128,68,1]{1,2,0,3:T(8,128)S(1)} bitcast.2663, s32[64,4]{0,1:T(4,128)S(1)} iota_add_fusion.10), kind=kOutput, calls=fused_computation.421.clone.1
+   0.012   0.3  71.1       1     6.52   3.2         1   0.0  Compute  while.63  [transport interp] semi_lagrangian_matmul.py:2263 _scan_level_blocks
+                                                            while.63 = (s32[]{:T(128)}, f32[16,2,4,64,128]{4,3,1,0,2:T(8,128)S(1)}, s32[16,2]{0,1:T(2,128)S(1)}, f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}, f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}, /*index=5*/f32[16,2,64,128]{3,2,1,0:T(8,128)S(1)}
+   0.009   0.3  71.3      16     0.00   0.0      2509   0.0 VMEM Write  copy.1385  [departure: midpoint interp] semi_lagrangian_matmul.py:3360 _matmul_3d_wind_and_sigma_dot_local.<locals>._scan_block
+                                                            copy.1385 = f32[64,12,256]{2,0,1:T(8,128)S(1)} copy(f32[64,12,256]{2,1,0:T(8,128)S(1)} bitcast.2616)
+
+perf_counters: not available in this profile
+
+utilization_viewer: not available in this profile
