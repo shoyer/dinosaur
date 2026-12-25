@@ -24,3 +24,9 @@ Labels: [M job] measured on the v5e, [X] XLA's compile-time cycle estimate (not 
 2. Stencil lookups from the window's few static candidates instead of one-hots over all 128+ rows: most of ~3.3 ms.
 3. Stop re-reading the 8-level window from HBM each level: up to ~4 ms.
 4. Longitude tiles with a halo (256 -> ~160 source columns), dense rows near the poles.
+
+## Log from 06:30 UTC (matmul path, then Pallas)
+- **3-pass longitude products, row means removed [M mm-x3a]**: TL127 cubic window 2 27.32 -> 24.12 ms (`Precision.HIGH`), 24.16 (`BF16_BF16_F32_X3`); linear 21.3. Products themselves halve (12.9 -> 6.4 ms) but removing the mean from the 8x duplicated projected field and moving it costs ~3 ms back: do it before projecting. One-step error vs gather (TL63 L16, ±25 unit signal): rms 9e-5, max 8.5e-4; full float32: rms 2-28e-6, max 1.5e-4. `one` (1 pass) not run.
+- `interpolate_3d` is itself jitted: flipping a module flag needs `jax.clear_caches()` (opts.py does it). First CPU comparison was void because of this.
+- Micro-benchmarks [M pl-micro1]: per (8,128) register: fma ~0.85 ns, sublane gather ~+0.4 ns, lane gather or lane roll ~+7-8 ns, unaligned lane load +9 ns, sublane roll ~+2 ns. So: resolve longitude without lane gathers at query time. In-kernel dot 256^3: 116 TFLOP/s bf16, 28.7 float32.
+- CFL table: matmul/cfl.txt [C]. Latitude: at TL127, 30 min, a window of 1 allows 86 m/s, 2 allows 172 m/s. TL255, 30 min: 43 / 86 m/s. Vertical is the tighter one: L32 at 30 min needs 2 levels for 2 Pa/s, 5 for 5 Pa/s; L137 needs 2 / 5 / 15 for 1 / 2 / 5 Pa/s.

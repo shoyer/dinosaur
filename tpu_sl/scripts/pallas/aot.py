@@ -10,6 +10,8 @@ sh=jax.sharding.SingleDeviceSharding(dev)
 def compile(f,*args):
   a=[jax.ShapeDtypeStruct(x.shape,x.dtype,sharding=sh) for x in args]
   return jax.jit(f).lower(*a).compile()
+import jax._src.tpu_info as _ti
+_ti.get_device_kind=lambda: 'TPU v5 lite'; _ti.get_num_device_cores=lambda: 1
 if __name__=='__main__':
   def k(x,i,o): o[...]=jnp.take_along_axis(x[...],i[...],axis=1,mode='promise_in_bounds')
   for dt in (jnp.float32,jnp.int32):
