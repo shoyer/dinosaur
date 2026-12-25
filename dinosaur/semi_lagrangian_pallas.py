@@ -68,6 +68,7 @@ import dataclasses
 import functools
 import math
 from typing import Literal, NamedTuple
+import warnings
 
 from dinosaur import lagrange_interpolation
 from dinosaur import semi_lagrangian_matmul
@@ -91,9 +92,13 @@ _REGISTER = (_SUBLANES, _LANES)
 # spacing of the equator.
 _THINNED_RESOLUTION = 1.5
 
-# On-chip scratch memory of one kernel call. The default limit for a kernel is
-# 16 MiB on TPU v5e; channels that do not fit are interpolated in turn.
-_SCRATCH_BYTES = 14 * 2**20
+# On-chip memory of one kernel call: the default limit on TPU v5e. Channels that
+# do not fit are interpolated in turn.
+_SCRATCH_BYTES = 2**24
+
+# Number of levels to interpolate in one kernel call, including halos: the first
+# of these for which the scratch memory suffices.
+_SLAB_LEVELS = (56, 40, 32, 24, 16)
 
 # Number of registers of queries for which stencils are computed at a time.
 _BATCH = 16
@@ -121,7 +126,7 @@ class _Source:
 
   values: jax.Array
   nodes: jax.Array
-  order: Literal["linear", "cubic"]
+  order: Literal['linear', 'cubic']
   limited_start: int
   reference: jax.Array | None = None
 
@@ -164,12 +169,12 @@ class _Queries(NamedTuple):
 
 
 def _stencil_size(order: str) -> int:
-  return 2 if order == "linear" else 4
+  return 2 if order == 'linear' else 4
 
 
 def _below(order: str) -> int:
   """Number of stencil nodes below the bracketing cell."""
-  return 0 if order == "linear" else 1
+  return 0 if order == 'linear' else 1
 
 
 def _round_up(x: int, multiple: int) -> int:
@@ -257,12 +262,12 @@ def _num_level_columns(source: _Source, shift: int) -> int:
 
 def _cell_column(order: str) -> int:
   """Column of the cell number in the tables of `lagrange_interpolation`."""
-  return 2 if order == "linear" else 8
+  return 2 if order == 'linear' else 8
 
 
 def _num_constants(order: str, *, vertical: bool = False) -> int:
   """Number of constants per cell in the tables of `lagrange_interpolation`."""
-  return 3 if order == "linear" else 9 + 2 * vertical
+  return 3 if order == 'linear' else 9 + 2 * vertical
 
 
 def _unpack_window(columns: Sequence[jax.Array], width: int):
@@ -319,10 +324,10 @@ class _Lift:
     middle = x.shape[1:-1]
     n = len(middle)
     pad = self.m * _SUBLANES - x.shape[0]
-    x = jnp.pad(x, [(0, pad)] + [(0, 0)] * (n + 1), mode="edge")
+    x = jnp.pad(x, [(0, pad)] + [(0, 0)] * (n + 1), mode='edge')
     x = x.reshape((_SUBLANES, self.m) + middle + (self.lanes, self.p))
     x = x.transpose(*range(2, n + 2), 1, n + 3, 0, n + 2)
-    x = jnp.pad(x, [(0, 0)] * (n + 3) + [(0, _LANES - self.lanes)], mode="edge")
+    x = jnp.pad(x, [(0, 0)] * (n + 3) + [(0, _LANES - self.lanes)], mode='edge')
     return x.reshape(middle + (self.registers * _SUBLANES, _LANES))
 
   def inverse(self, x: jax.Array) -> jax.Array:
@@ -1083,6 +1088,12 @@ def _make_kernels(layout: _KernelLayout):
   return kernel, adjoint_kernel
 
 
+def _scattered_registers(layout: _KernelLayout) -> tuple[int, int, int]:
+  """Registers for the weights of all columns, rows and levels in reach."""
+  levels = 2 * layout.level_shift + 1 + 4 + 2
+  return layout.window_columns, layout.window_rows, levels
+
+
 def _stencil_registers(layout: _KernelLayout, adjoint: bool) -> int:
   """Registers to store the stencils of a batch of registers of queries."""
   num_stencils = min(layout.lift.registers, _BATCH) * (2 + len(layout.sources))
@@ -1092,11 +1103,29 @@ def _stencil_registers(layout: _KernelLayout, adjoint: bool) -> int:
 
 
 def _ring_channels(layout: _KernelLayout, adjoint: bool) -> int:
-  """Number of channels for which the scratch memory suffices."""
-  register = _SUBLANES * _LANES * 4
-  num_rings = 2 if adjoint else 1
-  available = _SCRATCH_BYTES // register - _stencil_registers(layout, adjoint)
-  return max(available // (num_rings * layout.ring_registers(1)), 0)
+  """Number of channels for which the scratch memory suffices.
+
+  This counts what `_call_kernel` allocates. Inputs and outputs that change from
+  step to step have two buffers. The compiler also stores values that do not fit
+  the vector registers: `spilled` is an upper bound of what it was found to need.
+  """
+  registers = layout.lift.registers
+  scattered = sum(_scattered_registers(layout))
+  tables = layout.lift.m * sum(s.table_columns + 1 for s in layout.sources)
+  source = layout.ring_levels * layout.lift.p
+  constant = _stencil_registers(layout, adjoint) + tables
+  per_channel = 2 * (source + registers) + layout.ring_registers(1)
+  if adjoint:
+    constant += 3 * scattered + 12 * registers
+    per_channel += 2 * source + layout.ring_registers(1)
+    spilled = 2 * scattered
+    spilled_per_channel = 4 * layout.window_rows
+  else:
+    constant += 3 * scattered + 6 * registers
+    spilled = 0
+    spilled_per_channel = 2 * layout.window_rows
+  available = _SCRATCH_BYTES // (_SUBLANES * _LANES * 4) - constant - spilled
+  return max(available // (per_channel + spilled_per_channel), 0)
 
 
 def _fit_ring(layout: _KernelLayout, adjoint: bool) -> _KernelLayout:
@@ -1155,8 +1184,7 @@ def _call_kernel(inputs, layout: _KernelLayout, interpret: bool, out_ct=None):
       scratch(_stencil_registers(layout, adjoint=out_ct is not None)),
       pltpu.VMEM((num_stencils * 2, _LANES), jnp.float32),
   ]
-  levels = 2 * layout.level_shift + 1 + 4 + 2
-  stencil = [scratch(n) for n in (layout.window_columns, window_rows, levels)]
+  stencil = [scratch(n) for n in _scattered_registers(layout)]
 
   as_struct = lambda x: jax.ShapeDtypeStruct(x.shape, jnp.float32)
   kernel, adjoint_kernel = _make_kernels(layout)
@@ -1448,6 +1476,121 @@ def _to_thinned_order(
 #  =============================================================================
 
 
+def _kernel_layout(
+    sources: Sequence[_Source],
+    num_levels: int,
+    grid: spherical_harmonic.Grid,
+    order: str,
+    lat_shift: int,
+    level_shift: int,
+    segments: tuple[_Segment, ...],
+) -> _KernelLayout:
+  """The layout for queries on `num_levels` levels and all longitudes."""
+  lift = _Lift.create(num_levels, grid.longitude_nodes)
+  return _KernelLayout(
+      sources=tuple(
+          _KernelSource(
+              channels=s.num_channels,
+              limited_start=s.limited_start,
+              has_reference=(
+                  s.reference is not None and s.limited_start < s.num_channels
+              ),
+              extra_level=s.values.shape[1] > lift.m * _SUBLANES,
+              num_nodes=s.nodes.shape[0],
+              table_columns=_num_level_columns(s, level_shift),
+              order=s.order,
+          )
+          for s in sources
+      ),
+      lift=lift,
+      order=order,
+      lat_shift=lat_shift,
+      level_shift=level_shift,
+      lon_shift=_max_lon_shift(lat_shift),
+      segments=segments,
+  )
+
+
+def _slab_levels(
+    sources: Sequence[_Source],
+    num_levels: int,
+    grid: spherical_harmonic.Grid,
+    order: str,
+    lat_shift: int,
+    level_shift: int,
+) -> int | None:
+  """Number of levels to interpolate at a time, or None if no number fits."""
+  for levels in _SLAB_LEVELS:
+    levels = min(levels, num_levels)
+    if levels < num_levels and levels <= 2 * _level_halo(level_shift):
+      break
+    # The layout takes a source with more levels than a slab, which it has if it
+    # is on the boundaries of the levels, to need the additional register.
+    layout = _kernel_layout(
+        sources, levels, grid, order, lat_shift, level_shift, segments=()
+    )
+    if all(
+        _ring_channels(_fit_ring(layout, adjoint), adjoint)
+        for adjoint in (False, True)
+    ):
+      return levels
+  return None
+
+
+def _level_halo(level_shift: int) -> int:
+  """Number of levels beyond its own that the queries of a slab reach."""
+  return level_shift + 2
+
+
+def _interpolate_slabs(
+    sources: Sequence[_Source],
+    grid: spherical_harmonic.Grid,
+    lon: jax.Array,
+    sin_lat: jax.Array,
+    sigma: jax.Array,
+    block: _Block,
+    *,
+    order: str,
+    lat_shift: int,
+    level_shift: int,
+) -> list[jax.Array]:
+  """`_interpolate_block`, for a limited number of levels at a time.
+
+  The kernel's register layout needs sources and queries on the same levels, so
+  the levels that a slab shares with its neighbors are interpolated twice.
+  """
+  num_levels = lon.shape[0]
+  halo = _level_halo(level_shift)
+  slab_levels = _slab_levels(
+      sources, num_levels, grid, order, lat_shift, level_shift
+  )
+  num_slabs = 1
+  if slab_levels < num_levels:
+    num_slabs = -(-num_levels // (slab_levels - 2 * halo))
+  edges = np.linspace(0, num_levels, num_slabs + 1).round().astype(int).tolist()
+  results = []
+  for start, stop in zip(edges[:-1], edges[1:]):
+    first, last = max(start - halo, 0), min(stop + halo, num_levels)
+    slab_sources = []
+    for source in sources:
+      extra = source.values.shape[1] - num_levels
+      values = source.values[:, first : last + extra]
+      slab_sources.append(dataclasses.replace(source, values=values))
+    values = _interpolate_block(
+        slab_sources,
+        grid,
+        lon[first:last],
+        sin_lat[first:last],
+        sigma[first:last],
+        dataclasses.replace(block, levels=block.levels[first:last]),
+        order=order,
+        lat_shift=lat_shift,
+        level_shift=level_shift,
+    )
+    results.append([x[:, start - first : stop - first] for x in values])
+  return [jnp.concatenate(x, axis=1) for x in zip(*results)]
+
+
 def _interpolate_block(
     sources: Sequence[_Source],
     grid: spherical_harmonic.Grid,
@@ -1498,33 +1641,12 @@ def _interpolate_block(
       sigma=sigma,
   )
   lat_table = _latitude_table(grid, order, block.rows, lat_shift, sin_lat.dtype)
-  lift = _Lift.create(num_levels, n_lon)
-  layout = _KernelLayout(
-      sources=tuple(
-          _KernelSource(
-              channels=s.num_channels,
-              limited_start=s.limited_start,
-              has_reference=(
-                  s.reference is not None and s.limited_start < s.num_channels
-              ),
-              extra_level=s.values.shape[1] > lift.m * _SUBLANES,
-              num_nodes=s.nodes.shape[0],
-              table_columns=_num_level_columns(s, level_shift),
-              order=s.order,
-          )
-          for s in sources
-      ),
-      lift=lift,
-      order=order,
-      lat_shift=lat_shift,
-      level_shift=level_shift,
-      lon_shift=lon_shift,
-      segments=segments,
+  layout = _kernel_layout(
+      sources, num_levels, grid, order, lat_shift, level_shift, segments
   )
-
   results = _run_kernel(
       sources,
-      _Queries(*(lift(x) for x in queries)),
+      _Queries(*(layout.lift(x) for x in queries)),
       lat_table,
       layout,
       block,
@@ -1555,7 +1677,7 @@ def _slice_with_edges(
   """`x[start:start + size]` along `axis`, up to `pad` beyond either end."""
   width = [(0, 0)] * x.ndim
   width[axis] = (pad, pad)
-  x = jnp.pad(x, width, mode="edge")
+  x = jnp.pad(x, width, mode='edge')
   return lax.dynamic_slice_in_dim(x, start + pad, size, axis)
 
 
@@ -1581,19 +1703,19 @@ def _interpolate_shard(
     level_shift: vertical window half-width.
   """
   mesh = grid.spmd_mesh
-  x_shards, y_shards = mesh.shape["x"], mesh.shape["y"]
+  x_shards, y_shards = mesh.shape['x'], mesh.shape['y']
   z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
   num_levels, num_lons, num_rows = queries[0].shape
   if x_shards > 1:
     # The kernel relies on longitude being periodic, so every shard along 'x'
     # interpolates all longitudes.
-    queries = [lax.all_gather(q, "x", axis=1, tiled=True) for q in queries]
+    queries = [lax.all_gather(q, 'x', axis=1, tiled=True) for q in queries]
 
   # Latitude rows `first_row - lat_halo` to `first_row + num_rows + lat_halo`.
   lat_halo = lat_shift + lagrange_interpolation.HALO_WIDTH
   # Levels `first_level - level_halo` to
   # `first_level + num_levels + level_halo`.
-  level_halo = level_shift + 2 if z_shards > 1 else 0
+  level_halo = _level_halo(level_shift) if z_shards > 1 else 0
   first_row, first_level = 0, 0
   extended = []
   for x in values:
@@ -1629,7 +1751,7 @@ def _interpolate_shard(
   # The halo levels take part in the kernel's register layout, so they are
   # interpolated too, at the departure points of the nearest level.
   pad = [(level_halo, level_halo), (0, 0), (0, 0)]
-  queries = [jnp.pad(q, pad, mode="edge") for q in queries]
+  queries = [jnp.pad(q, pad, mode='edge') for q in queries]
   all_levels = num_levels * z_shards
   levels = first_level - level_halo + jnp.arange(queries[0].shape[0])
   levels = jnp.clip(levels, 0, all_levels - 1).astype(jnp.int32)
@@ -1645,7 +1767,7 @@ def _interpolate_shard(
 
   def branch(segments):
     def run(extended, queries, rows, levels):
-      return _interpolate_block(
+      return _interpolate_slabs(
           make_sources(extended),
           grid,
           *queries,
@@ -1663,13 +1785,13 @@ def _interpolate_shard(
   else:
     index = np.array([distinct.index(s) for s in shard_segments])
     results = lax.switch(
-        jnp.asarray(index)[lax.axis_index("y")],
+        jnp.asarray(index)[lax.axis_index('y')],
         [branch(s) for s in distinct],
         *operands,
     )
   results = [r[:, level_halo : level_halo + num_levels] for r in results]
   if x_shards > 1:
-    start = lax.axis_index("x") * num_lons
+    start = lax.axis_index('x') * num_lons
     results = [
         lax.dynamic_slice_in_dim(r, start, num_lons, axis=2) for r in results
     ]
@@ -1682,7 +1804,6 @@ def _interpolate(
     lon: jax.Array,
     sin_lat: jax.Array,
     sigma: jax.Array,
-    *,
     order: str,
     max_lat_shift: int,
     max_vertical_shift: int,
@@ -1701,7 +1822,7 @@ def _interpolate(
   mesh = semi_lagrangian_matmul.spatial_mesh(grid)
   if mesh is None:
     segments = _segments(
-        grid, kwargs["lat_shift"], _max_lon_shift(kwargs["lat_shift"])
+        grid, kwargs['lat_shift'], _max_lon_shift(kwargs['lat_shift'])
     )
     block = _Block(
         segments,
@@ -1716,13 +1837,13 @@ def _interpolate(
         )
         for s in sources
     ]
-    return _interpolate_block(
+    return _interpolate_slabs(
         sources, grid, lon, sin_lat, sigma, block, **kwargs
     )
 
-  z_axis = "z" if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
-  query_spec = P(z_axis, "x", "y")
-  value_spec = P(None, z_axis, "x", "y")
+  z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
+  query_spec = P(z_axis, 'x', 'y')
+  value_spec = P(None, z_axis, 'x', 'y')
   constants = [(s.nodes, s.reference) for s in sources]
 
   def function(values, queries, constants):
@@ -1743,7 +1864,7 @@ def _interpolate(
           jax.tree.map(lambda _: P(), constants),
       ),
       out_specs=[value_spec] * len(sources),
-      axis_names=frozenset("zxy") & frozenset(mesh.axis_names),
+      axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
       # The scratch memory of the Pallas interpreter has no axis types. Without
       # them, JAX still transposes this function correctly since its outputs
       # are sharded along all axes of the mesh, and so are its inputs except
@@ -1753,18 +1874,46 @@ def _interpolate(
 
 
 def _is_supported(
-    grid: spherical_harmonic.Grid, lon: jax.Array, *arrays: jax.Array
+    sources: Sequence[_Source],
+    grid: spherical_harmonic.Grid,
+    queries: Sequence[jax.Array],
+    order: str,
+    max_lat_shift: int,
+    max_vertical_shift: int,
 ) -> bool:
-  """Whether the kernel applies; otherwise 'matmul' is used."""
+  """Whether the kernel applies. If not, warns that 'matmul' is used."""
   mesh = semi_lagrangian_matmul.spatial_mesh(grid)
-  return (
-      lon.shape[0] % semi_lagrangian_matmul.mesh_z_shards(mesh) == 0
-      and grid.nodal_padding == (0, 0)
-      and grid.longitude_nodes >= 32
-      and grid.latitude_nodes >= 16
-      and lon.shape[0] >= _SUBLANES
-      and all(x.dtype == jnp.float32 for x in (lon, *arrays))
+  z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
+  lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift)
+  level_shift = lagrange_interpolation.effective_window_shift(
+      max_vertical_shift
   )
+  num_levels = queries[0].shape[0]
+  arrays = [*queries, *(s.values for s in sources)]
+
+  def fits() -> bool:
+    levels = num_levels // z_shards
+    if z_shards > 1:
+      levels += 2 * _level_halo(level_shift)
+    slab = _slab_levels(sources, levels, grid, order, lat_shift, level_shift)
+    return slab is not None
+
+  if any(x.dtype != jnp.float32 for x in arrays):
+    reason = 'not all inputs are float32'
+  elif grid.nodal_padding != (0, 0):
+    reason = 'the nodal grid is padded'
+  elif num_levels < _SUBLANES or num_levels % z_shards:
+    reason = f"{num_levels} levels are too few, or not divisible among shards"
+  elif grid.longitude_nodes < max(
+      32, _max_lon_shift(lat_shift) + 4
+  ) or grid.latitude_nodes < max(16, 2 * lat_shift + 4):
+    reason = f"the grid is too small for a window of {lat_shift} cells"
+  elif not fits():
+    reason = 'the windows are too large for the scratch memory of a TPU'
+  else:
+    return True
+  warnings.warn(f"method='matmul' is used instead of 'pallas' since {reason}.")
+  return False
 
 
 def interpolate_3d_grid(
@@ -1777,7 +1926,7 @@ def interpolate_3d_grid(
     *,
     order: str,
     limiter: str | None,
-    vertical_order: Literal["linear", "cubic"],
+    vertical_order: Literal['linear', 'cubic'],
     limiter_bound_reference: Array | None,
     max_lat_shift: int,
     max_vertical_shift: int,
@@ -1786,15 +1935,16 @@ def interpolate_3d_grid(
 ) -> tuple[jax.Array, jax.Array | None]:
   """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
 
-  Falls back to that function on a grid with nodal padding, for dtypes other
-  than float32 and for fewer than 8 levels.
+  Falls back to that function, with a warning, on a grid with nodal padding, for
+  dtypes other than float32, for fewer than 8 levels and for windows that are too
+  large for the grid or the kernel's scratch memory.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start
   if limited_start >= num_channels:
     limiter_bound_reference = None
 
-  def matmul(fields, lon, sin_lat, sigma, nodes, reference, lon_stride=None):
+  def matmul(fields, lon, sin_lat, sigma, nodes, reference):
     return semi_lagrangian_matmul.interpolate_3d_grid(
         fields,
         grid,
@@ -1810,51 +1960,36 @@ def interpolate_3d_grid(
         max_vertical_shift=max_vertical_shift,
         limited_channel_start=limited_channel_start,
         trilinear_channel_start=trilinear_channel_start,
-        lon_stride=lon_stride,
     )
 
-  args = (fields_4d, lon, sin_lat, sigma, sigma_nodes, limiter_bound_reference)
-  if (
-      not _is_supported(grid, lon, fields_4d, sin_lat, sigma)
-      or lon.shape[0] != fields_4d.shape[1]
+  nodes = jnp.asarray(sigma_nodes, jnp.float32)
+  reference = limiter_bound_reference
+  if reference is not None:
+    reference = jnp.asarray(reference, jnp.float32)
+    reference = reference - reference.mean()
+  source = _Source(fields_4d, nodes, vertical_order, limited_start, reference)
+  queries = (lon, sin_lat, sigma)
+  shifts = (max_lat_shift, max_vertical_shift)
+  if lon.shape[0] != fields_4d.shape[1] or not _is_supported(
+      [source], grid, queries, order, *shifts
   ):
-    return matmul(*args)
+    return matmul(fields_4d, *queries, sigma_nodes, limiter_bound_reference)
 
-  def function(fields, lon, sin_lat, sigma, nodes, reference):
-    nodes = jnp.asarray(nodes, jnp.float32)
-    if reference is not None:
-      reference = jnp.asarray(reference, jnp.float32)
-      reference = reference - reference.mean()
-    run = functools.partial(
-        _interpolate,
-        grid=grid,
-        lon=lon,
-        sin_lat=sin_lat,
-        sigma=sigma,
-        max_lat_shift=max_lat_shift,
-        max_vertical_shift=max_vertical_shift,
-    )
-    (values,) = run(
-        [_Source(fields, nodes, vertical_order, limited_start, reference)],
-        order=order,
-    )
-    if trilinear_channel_start is None:
-      return values, None
-    if (
-        order == "linear"
-        and vertical_order == "linear"
-        and limited_start >= num_channels
-    ):
-      return values, values[trilinear_channel_start:]
-    if trilinear_channel_start >= num_channels:
-      return values, values[:0]
-    fields = fields[trilinear_channel_start:]
-    (trilinear,) = run(
-        [_Source(fields, nodes, "linear", fields.shape[0])], order="linear"
-    )
-    return values, trilinear
-
-  return function(*args)
+  (values,) = _interpolate([source], grid, *queries, order, *shifts)
+  if trilinear_channel_start is None:
+    return values, None
+  if (
+      order == 'linear'
+      and vertical_order == 'linear'
+      and limited_start >= num_channels
+  ):
+    return values, values[trilinear_channel_start:]
+  if trilinear_channel_start >= num_channels:
+    return values, values[:0]
+  fields = fields_4d[trilinear_channel_start:]
+  source = _Source(fields, nodes, 'linear', fields.shape[0])
+  (trilinear,) = _interpolate([source], grid, *queries, 'linear', *shifts)
+  return values, trilinear
 
 
 def interpolate_3d_wind_and_sigma_dot(
@@ -1872,16 +2007,7 @@ def interpolate_3d_wind_and_sigma_dot(
 ) -> tuple[jax.Array, jax.Array]:
   """As the function of this name in `semi_lagrangian_matmul`."""
 
-  def matmul(
-      wind,
-      sigma_dot,
-      lon,
-      sin_lat,
-      sigma,
-      centers,
-      boundaries,
-      lon_stride=None,
-  ):
+  def matmul(wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries):
     return semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot(
         wind,
         sigma_dot,
@@ -1893,36 +2019,17 @@ def interpolate_3d_wind_and_sigma_dot(
         boundaries,
         max_lat_shift=max_lat_shift,
         max_vertical_shift=max_vertical_shift,
-        lon_stride=lon_stride,
     )
 
-  args = (wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries)
-  if not _is_supported(grid, lon, wind, sigma_dot, sin_lat, sigma):
-    return matmul(*args)
-
-  def function(wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries):
-    sources = [
-        _Source(
-            x,
-            jnp.asarray(nodes, jnp.float32),
-            "linear",
-            x.shape[0],
-        )
-        for x, nodes in (
-            (wind, centers),
-            (sigma_dot[jnp.newaxis], boundaries),
-        )
-    ]
-    wind_out, sigma_dot_out = _interpolate(
-        sources,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        order="linear",
-        max_lat_shift=max_lat_shift,
-        max_vertical_shift=max_vertical_shift,
-    )
-    return wind_out, sigma_dot_out[0]
-
-  return function(*args)
+  sources = [
+      _Source(x, jnp.asarray(nodes, jnp.float32), 'linear', x.shape[0])
+      for x, nodes in ((wind, centers), (sigma_dot[jnp.newaxis], boundaries))
+  ]
+  queries = (lon, sin_lat, sigma)
+  shifts = (max_lat_shift, max_vertical_shift)
+  if not _is_supported(sources, grid, queries, 'linear', *shifts):
+    return matmul(wind, sigma_dot, *queries, centers, boundaries)
+  wind_out, sigma_dot_out = _interpolate(
+      sources, grid, *queries, 'linear', *shifts
+  )
+  return wind_out, sigma_dot_out[0]

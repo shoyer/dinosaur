@@ -57,7 +57,7 @@ def _setup(grid, levels, channels, *, cells=1.0, seed=0):
   rng = np.random.default_rng(seed)
   centers, _ = _nodes(levels)
   n_lon, n_lat = grid.nodal_shape
-  lon, sin_lat = np.meshgrid(*grid.nodal_axes, indexing="ij")
+  lon, sin_lat = np.meshgrid(*grid.nodal_axes, indexing='ij')
   lat = np.arcsin(sin_lat)
   shape = (levels, n_lon, n_lat)
 
@@ -138,19 +138,19 @@ def _reference(interpolate, fields, grid, queries, shift):
 class SemiLagrangianPallasTest(parameterized.TestCase):
 
   @parameterized.parameters(
-      dict(order="cubic", vertical_order="cubic"),
-      dict(order="cubic", vertical_order="linear", shift=1),
-      dict(order="cubic", vertical_order="cubic", shift=1),
-      dict(order="linear", vertical_order="linear"),
+      dict(order='cubic', vertical_order='cubic'),
+      dict(order='cubic', vertical_order='linear', shift=1),
+      dict(order='cubic', vertical_order='cubic', shift=1),
+      dict(order='linear', vertical_order='linear'),
       # Partly filled registers, padded levels.
-      dict(order="cubic", vertical_order="cubic", n_lon=96, levels=11),
+      dict(order='cubic', vertical_order='cubic', n_lon=96, levels=11),
       # Several longitudes per lane, several levels per sublane.
       dict(
-          order="cubic", vertical_order="cubic", n_lon=256, levels=16, shift=1
+          order='cubic', vertical_order='cubic', n_lon=256, levels=16, shift=1
       ),
       # Displacements beyond the window are clamped.
-      dict(order="cubic", vertical_order="cubic", cells=4),
-      dict(order="linear", vertical_order="linear", n_lon=64, cells=12),
+      dict(order='cubic', vertical_order='cubic', cells=4),
+      dict(order='linear', vertical_order='linear', n_lon=64, cells=12),
   )
   def test_matches_gather(
       self, order, vertical_order, shift=2, n_lon=128, levels=8, cells=1.0
@@ -158,7 +158,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     grid = _grid(n_lon, 32)
     fields, queries, nodes = _setup(grid, levels, 2, cells=cells)
 
-    def interpolate(fields, grid, queries, method="gather"):
+    def interpolate(fields, grid, queries, method='gather'):
       return semi_lagrangian.interpolate_3d(
           fields,
           grid,
@@ -172,7 +172,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       )
 
     expected = _reference(interpolate, fields, grid, queries, shift)
-    actual = interpolate(fields, grid, queries, "pallas")
+    actual = interpolate(fields, grid, queries, 'pallas')
     np.testing.assert_allclose(actual, expected, atol=30 * _TOLERANCE)
 
   @parameterized.parameters(False, True)
@@ -181,15 +181,15 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     fields, queries, nodes = _setup(grid, 9, 3)
     reference = np.linspace(-60, 20, 9) ** 2 / 50 if with_reference else None
 
-    def interpolate(fields, grid, queries, method="gather"):
+    def interpolate(fields, grid, queries, method='gather'):
       return semi_lagrangian._interpolate_3d_mixed(
           fields,
           grid,
           *queries,
           nodes,
-          order="cubic",
-          vertical_order="cubic",
-          limiter="quasi_monotone",
+          order='cubic',
+          vertical_order='cubic',
+          limiter='quasi_monotone',
           limited_channel_start=1,
           trilinear_channel_start=2,
           limiter_bound_reference=reference,
@@ -199,7 +199,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       )
 
     expected = _reference(interpolate, fields, grid, queries, 2)
-    actual = interpolate(fields, grid, queries, "pallas")
+    actual = interpolate(fields, grid, queries, 'pallas')
     np.testing.assert_allclose(actual[0], expected[0], atol=30 * _TOLERANCE)
     np.testing.assert_allclose(actual[1], expected[1], atol=30 * _TOLERANCE)
 
@@ -231,11 +231,11 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     np.testing.assert_allclose(actual[1], expected[1], atol=_TOLERANCE)
 
   @parameterized.parameters(
-      dict(scratch_bytes=2**21, compact=False),  # Several calls.
-      dict(scratch_bytes=2**19, compact=True),  # No space for rotated copies.
-      dict(scratch_bytes=2**19, compact=True, n_lon=96),
+      dict(scratch_kib=2800, compact=False),  # Several calls.
+      dict(scratch_kib=1280, compact=True),  # No space for rotated copies.
+      dict(scratch_kib=1280, compact=True, n_lon=96),
   )
-  def test_little_scratch_memory(self, scratch_bytes, compact, n_lon=64):
+  def test_little_scratch_memory(self, scratch_kib, compact, n_lon=64):
     grid = _grid(n_lon, 32)
     fields, queries, nodes = _setup(grid, 8, 5)
 
@@ -245,8 +245,8 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
           grid,
           *inputs[1:],
           nodes,
-          method="pallas",
-          limiter="quasi_monotone",
+          method='pallas',
+          limiter='quasi_monotone',
           max_lat_shift=2,
           max_vertical_shift=2,
       )
@@ -267,9 +267,9 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     jax.clear_caches()
     with (
         mock.patch.object(
-            semi_lagrangian_pallas, "_SCRATCH_BYTES", scratch_bytes
+            semi_lagrangian_pallas, '_SCRATCH_BYTES', scratch_kib * 1024
         ),
-        mock.patch.object(semi_lagrangian_pallas, "_fit_ring", record),
+        mock.patch.object(semi_lagrangian_pallas, '_fit_ring', record),
     ):
       actual = run(fields, *queries)
     jax.clear_caches()
@@ -277,9 +277,47 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
       np.testing.assert_allclose(a, b, atol=1e-5 * np.abs(b).max())
 
+  def test_slabs_of_levels(self):
+    grid = _grid(64, 32)
+    fields, queries, nodes = _setup(grid, 22, 3, cells=1.5)
+    sigma_dot = jnp.concatenate([fields[0], fields[0, :1]])
+
+    def interpolate(fields, sigma_dot, *queries):
+      values = semi_lagrangian.interpolate_3d(
+          fields,
+          grid,
+          *queries,
+          nodes,
+          method='pallas',
+          max_lat_shift=2,
+          max_vertical_shift=2,
+      )
+      winds = semi_lagrangian_pallas.interpolate_3d_wind_and_sigma_dot(
+          fields,
+          sigma_dot,
+          grid,
+          *queries,
+          *_nodes(22),
+          max_lat_shift=1,
+          max_vertical_shift=1,
+      )
+      return values, winds
+
+    def run():
+      jax.clear_caches()
+      values, vjp = jax.vjp(jax.jit(interpolate), fields, sigma_dot, *queries)
+      return values, vjp(jax.tree.map(lambda x: x - 250, values))
+
+    expected = run()
+    with mock.patch.object(semi_lagrangian_pallas, '_SLAB_LEVELS', (16,)):
+      actual = run()
+    jax.clear_caches()
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+      np.testing.assert_allclose(a, b, atol=1e-5 * np.abs(b).max())
+
   @parameterized.parameters(
       dict(limiter=None),
-      dict(limiter="quasi_monotone"),
+      dict(limiter='quasi_monotone'),
       # Many queries are clamped, in every direction.
       dict(limiter=None, cells=4),
   )
@@ -289,14 +327,14 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     fields, queries, nodes = _setup(grid, 8, 2, cells=cells)
     reference = None if limiter is None else 100 * nodes**2
 
-    def interpolate(fields, grid, queries, method="gather"):
+    def interpolate(fields, grid, queries, method='gather'):
       return semi_lagrangian._interpolate_3d_mixed(
           fields,
           grid,
           *queries,
           nodes,
-          order="cubic",
-          vertical_order="cubic",
+          order='cubic',
+          vertical_order='cubic',
           limiter=limiter,
           limited_channel_start=1,
           trilinear_channel_start=1,
@@ -311,7 +349,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
     self._check_transpose(
         forward,
-        lambda inputs: interpolate(inputs[0], grid, inputs[1:], "pallas"),
+        lambda inputs: interpolate(inputs[0], grid, inputs[1:], 'pallas'),
         (fields, *queries),
     )
 
@@ -371,17 +409,29 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
             dot(jv, w), dot(v[n], gradient[n]), atol=2e-5 * scale
         )
 
-  def test_unsupported_inputs_fall_back(self):
-    grid = _grid(64, 32)
-    fields, queries, nodes = _setup(grid, 4, 1)  # Too few levels.
-    expected, actual = [
-        semi_lagrangian.interpolate_3d(
-            fields, grid, *queries, nodes, method=method
-        )
-        for method in ("matmul", "pallas")
-    ]
-    np.testing.assert_array_equal(actual, expected)
+  @parameterized.named_parameters(
+      ('few_levels', 32, 4, 2, 2, 'levels are too few'),
+      ('small_grid', 16, 8, 7, 2, 'grid is too small'),
+      ('tall_window', 32, 60, 2, 30, 'scratch memory'),
+  )
+  def test_unsupported_inputs_fall_back(
+      self, num_lat, levels, lat_shift, level_shift, message
+  ):
+    grid = _grid(2 * num_lat, num_lat)
+    fields, queries, nodes = _setup(grid, levels, 1)
+    interpolate = functools.partial(
+        semi_lagrangian.interpolate_3d,
+        fields,
+        grid,
+        *queries,
+        nodes,
+        max_lat_shift=lat_shift,
+        max_vertical_shift=level_shift,
+    )
+    with self.assertWarnsRegex(UserWarning, message):
+      actual = interpolate(method='pallas')
+    np.testing.assert_array_equal(actual, interpolate(method='matmul'))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
   absltest.main()
