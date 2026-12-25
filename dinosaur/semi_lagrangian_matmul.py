@@ -127,6 +127,11 @@ _WIND_SIGMA_DOT_BLOCK_VMEM_PROBE = 118 * _MIB
 # which are small enough to need fewer significant bits.
 _TPU_LON_PRECISION: jax.lax.PrecisionLike = None
 
+# Whether the windowed kernels look up a query's cell on TPU among the few cells
+# its window allows (`lagrange_interpolation.CellWindow`) instead of with
+# one-hot products over every latitude row and level.
+_TPU_WINDOW_LOOKUP = False
+
 # TPU (8, 128) tiling of 32-bit arrays: the minor axis is padded to a multiple
 # of 128 lanes and the second-minor axis to a multiple of 8 sublanes. Buffer
 # footprint estimates and the K axis of the one-hot products use these.
@@ -463,6 +468,26 @@ def _lon_product_inputs(
     )
   mean = f_lat.mean(axis=-1, keepdims=True)
   return f_lat - mean, mean, _TPU_LON_PRECISION
+
+
+def _query_cell_windows(
+    grid: spherical_harmonic.Grid,
+    order: str,
+    win_lat_start: jax.Array,
+    w_lat_size: int,
+    dtype: jnp.dtype,
+    include_linear_fractions: bool = False,
+) -> lagrange_interpolation.CellWindow:
+  """Latitude cells whose stencils lie in each arrival row's window."""
+  halo = 0 if order == 'linear' else 1  # stencil rows below the cell
+  return lagrange_interpolation.latitude_cell_window(
+      grid,
+      order,
+      win_lat_start + halo,
+      w_lat_size - 1 - 2 * halo,
+      dtype,
+      include_linear_fractions=include_linear_fractions,
+  )
 
 
 def _gather_lat_with_halo(
@@ -2007,6 +2032,10 @@ class _Matmul3DOperands:
     sig_hi_arr: [l_q_loc] upper σ clamp per query level.
     m_arange: [n_lon, 1] longitude positions.
     lat_arange: [w_lat_size, 1] latitude window positions.
+    lat_cells: candidate latitude cells per arrival row, or None to look the
+      cells up among all rows.
+    level_cells: candidate cells per query level (padded to whole blocks), as
+      returned by `level_cell_windows`, or None.
     dot_prec_rhs_binary: dot precision for products whose right operand is an
       exact 0/1 matrix.
     dot_prec_f32: dot precision for the field contractions.
@@ -2032,6 +2061,8 @@ class _Matmul3DOperands:
   sig_hi_arr: jax.Array
   m_arange: jax.Array
   lat_arange: jax.Array
+  lat_cells: lagrange_interpolation.CellWindow | None
+  level_cells: tuple[jax.Array, jax.Array] | None
   dot_prec_rhs_binary: jax.lax.PrecisionLike
   dot_prec_f32: jax.lax.PrecisionLike
   dot_prec_tri: jax.lax.PrecisionLike
@@ -2227,6 +2258,14 @@ def _level_block_length(
   ):
     return _TPU_BLOCK_LEVELS
   return 1
+
+
+def _padded_levels(num_levels: int, b_len: int) -> np.ndarray:
+  """Query levels as `_scan_level_blocks` pads them, repeating the last."""
+  return np.minimum(
+      np.arange(_round_to_multiple(num_levels, b_len), dtype=np.int32),
+      num_levels - 1,
+  )
 
 
 def _scan_level_blocks(
@@ -2601,6 +2640,7 @@ def _eval_level_block(
       plan.order,
       include_linear_fractions=separate_trilinear,
       lat_bounds=ops.lat_bounds_t,
+      lat_window=ops.lat_cells,
   )
   lon_idx, lon_w = h_stencil.lon_indices, h_stencil.lon_weights
   lat_idx, lat_w = h_stencil.lat_indices, h_stencil.lat_weights
@@ -2613,6 +2653,17 @@ def _eval_level_block(
       is_tpu=plan.is_tpu,
       include_linear_fractions=separate_trilinear,
       sigma_bounds=sigma_bounds_s,
+      level_window=(
+          None
+          if ops.level_cells is None
+          else lagrange_interpolation.level_cell_window(
+              *(
+                  lax.dynamic_slice_in_dim(x, k0_s, b_len, axis=0)
+                  for x in ops.level_cells
+              ),
+              nx_loc,
+          )
+      ),
   )
 
   k_glob = jnp.minimum(ops.k_offset + k0_s, plan.l_src - 1)
@@ -3049,6 +3100,25 @@ def _matmul_3d_local(
         dtype,
     )
 
+  lat_cells = None
+  level_cells = None
+  if _TPU_WINDOW_LOOKUP and plan.is_tpu:
+    lat_cells = _query_cell_windows(
+        grid,
+        plan.order,
+        win_lat_start,
+        plan.w_lat_size,
+        sin_lat_q.dtype,
+        plan.need_separate_trilinear,
+    )
+    level_cells = lagrange_interpolation.level_cell_windows(
+        sigma_nodes,
+        plan.vertical_order,
+        k_offset + _padded_levels(plan.l_q_loc, plan.block_levels),
+        spec.max_vertical_shift,
+        sigma_q.dtype,
+    )
+
   # Queries are pre-transposed once, outside every `lax.scan`, and laid out
   # [ny_loc, nx] inside the scans.
   sig_lo_arr, sig_hi_arr = sigma_bounds
@@ -3072,6 +3142,8 @@ def _matmul_3d_local(
       sig_hi_arr=sig_hi_arr,
       m_arange=jnp.arange(plan.n_lon, dtype=jnp.int32)[:, jnp.newaxis],
       lat_arange=jnp.arange(plan.w_lat_size, dtype=jnp.int32)[:, jnp.newaxis],
+      lat_cells=lat_cells,
+      level_cells=level_cells,
       dot_prec_rhs_binary=_resolve_rhs_binary_dot_precision(
           f_buf, m_lat_2d, plan.is_tpu
       ),
@@ -3309,6 +3381,13 @@ def _matmul_3d_wind_and_sigma_dot_local(
   k_sd_raw = w_lat_size
   k_sd_pad = _round_to_multiple(k_sd_raw, _TPU_SUBLANES)
   sd_lat = _project_lat_window(sd_buf, m_lat_2d, w_lat_size, is_tpu)
+  lat_cells = None
+  c_cells = None
+  b_cells = None
+  if _TPU_WINDOW_LOOKUP and is_tpu:
+    lat_cells = _query_cell_windows(
+        grid, 'linear', win_lat_start, w_lat_size, sin_lat_q.dtype
+    )
   wind_lat, wind_mean, lon_precision = _lon_product_inputs(wind_lat, is_tpu)
   sd_lat, sd_mean, _ = _lon_product_inputs(sd_lat, is_tpu)
 
@@ -3348,6 +3427,23 @@ def _matmul_3d_wind_and_sigma_dot_local(
       l_q_loc, is_tpu, _block_bytes, _WIND_SIGMA_DOT_BLOCK_VMEM_PROBE
   )
 
+  if _TPU_WINDOW_LOOKUP and is_tpu:
+    q_levels = _padded_levels(l_q_loc, b_len)
+    c_cells, b_cells = (
+        lagrange_interpolation.level_cell_windows(
+            nodes, 'linear', q_levels, max_vertical_shift, sigma_q.dtype
+        )
+        for nodes in (centers, boundaries)
+    )
+
+  def _level_window(cells, k0):
+    if cells is None:
+      return None
+    return lagrange_interpolation.level_cell_window(
+        *(lax.dynamic_slice_in_dim(x, k0, b_len, axis=0) for x in cells),
+        nx_loc,
+    )
+
   w_z_c_blk = min(l_buf_c, min(l_src_c, w_z_c_size + b_len - 1))
   w_z_b_blk = min(l_buf_b, min(l_src_b, w_z_b_size + b_len - 1))
   z_c_arange = jnp.arange(w_z_c_blk, dtype=jnp.int32)[:, jnp.newaxis]
@@ -3375,7 +3471,12 @@ def _matmul_3d_wind_and_sigma_dot_local(
       ]
 
     h_stencil = lagrange_interpolation.horizontal_stencil(
-        grid, lon_s, sin_lat_s, 'linear', lat_bounds=lat_bounds_t
+        grid,
+        lon_s,
+        sin_lat_s,
+        'linear',
+        lat_bounds=lat_bounds_t,
+        lat_window=lat_cells,
     )
     lon_idx, lon_w = h_stencil.lon_indices, h_stencil.lon_weights
     lat_idx, lat_w = h_stencil.lat_indices, h_stencil.lat_weights
@@ -3385,6 +3486,7 @@ def _matmul_3d_wind_and_sigma_dot_local(
         'linear',
         is_tpu=is_tpu,
         sigma_bounds=tuple(z_bounds_s[:2]),
+        level_window=_level_window(c_cells, k0_s),
     )
     lvl_b_idx, lvl_b_w, _, _, _ = lagrange_interpolation.vertical_stencil(
         sigma_s,
@@ -3392,6 +3494,7 @@ def _matmul_3d_wind_and_sigma_dot_local(
         'linear',
         is_tpu=is_tpu,
         sigma_bounds=tuple(z_bounds_s[2:]),
+        level_window=_level_window(b_cells, k0_s),
     )
 
     k_glob_c = jnp.minimum(k0_s, l_src_c - 1)
