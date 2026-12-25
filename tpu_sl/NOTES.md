@@ -131,3 +131,9 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 - Planning: `_slab_levels` tries slabs of 56, 40, 32, 24, 16 levels; the ring is extended if one channel fits, else compact; if nothing fits, matmul with a warning. The estimate covers the compiler's stack: bound fitted to the smallest `xla_tpu_scoped_vmem_limit_kib` for which 24 kernels compile (AOT for v5e, O/pallas/minmem.py, calib.py); it is 0-7% above the need. The previous estimate was up to 780 registers too low.
 - User option, untested on the chip: a larger `xla_tpu_scoped_vmem_limit_kib` helps the compiler, but the planner does not read it (`_SCRATCH_BYTES` = 16 MiB).
 - Falls back to matmul: vertical windows from about 16-20 cells on deep grids; TL255 L32 with lat window >= 16 and vertical >= 12.
+
+## SETTLS accuracy (settls1-3) [M]
+
+9-day baroclinic wave, TL127 L32, w2, pallas. **Not a fair swap at the default model top (0.1 hPa)**: SETTLS becomes NaN within the first day at 15, 20 and 30 min steps; RK2 is stable at 30. At 30 min it fails at step 32 with matmul and with pallas (cold departure points with 2 iterations: step 31), at 15 min at step 41. So it is the scheme and not the kernel; at TL31 on CPU with 'gather' the divergence grows exponentially too, and stops growing with the top at 10 hPa. The existing SETTLS test uses T21 on sigma levels.
+With the top at 10 hPa (where this wave hardly develops, so a weak test), SETTLS at 30 min is stable for 9 days and as accurate as RK2 at 30 min: day-9 ps rms against a 5-min SL run 1.77 / 1.72 hPa, against Eulerian 0.33 / 0.37; temperature 0.709 / 0.713 and 0.381 / 0.388 K; tracer 0.0658 / 0.0653 and 0.0126 / 0.0136.
+RK2 at 30 min, default top, day 9: ps rms 1.27 hPa against SL at 5 min, 0.78 against Eulerian; those two references differ by 1.1.
