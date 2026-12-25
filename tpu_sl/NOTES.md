@@ -88,3 +88,6 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 - [C AOT] full sharded step with 'pallas', TL127 L32 w2: v5e:2x2 (y4) compiles, 65 s, 66 MiB temp per chip, 191 ppermutes, no all-gather; v5e:2x4 (z2 y4) compiles, 60 s, 54 MiB, 206 ppermutes, 137 all-gathers, 4 all-reduces (whole model; not attributed to parts). Never run on more than one real chip.
 - Not done: longitude halo for x sharding; Pallas backward (reverse mode uses matmul); a second windowed kernel design (only the per-point gather kernel, 294 ms, was compared); SETTLS timing; L137; chip timing of the reverse pass; trimming the three 0.2 ms query reorderings and ln(ps) (0.5 ms).
 - Job caveat: pl-kst1 hit its 590 s limit, so it has no TL63 linear number.
+
+## Training cost (coordinator item 1)
+- [M gr1, commit 2e3b4d3] value+gradient, w2 cubic. Full step TL127 L32: pallas forward + matmul backward **141.6 ms** (forward alone 9.79; 9.4 GiB temp); pure matmul **out of memory** (needs 20.5 GiB of 15.75); Eulerian 10.24 (forward 4.52). TL63: pallas 24.6, matmul 23.0, Eulerian 1.95 (forward 2.34 / 4.19 / 0.95). One 5-channel transport TL127: matmul 46.9, pallas+matmul backward 49.1; with limiter 69.8 / 90.4.
