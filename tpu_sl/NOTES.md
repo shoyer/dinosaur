@@ -171,3 +171,11 @@ Memory estimate: besides the 24 bisected kernels, every kernel of 16 planned con
 ### 'one-mm' in a full step (mm1, mm2) [M]: dropped
 
 Queries in one transpose and results by the permutation matmul, TL127 L32 w2: values and gradients of a transport are bit-identical on the chip too. Step forward 9.00 against 8.98-9.00 ms, gradient 24.59 against 24.78 ms: below the 0.3 ms that would justify it. The gain of the lone transport (3.34 -> 2.44) does not carry over to the step.
+
+### Clean branch, second round
+
+- Off TPU, method='pallas' falls back to 'matmul' with a warning; tests turn the interpreter on (`_INTERPRET`).
+- The Pallas interpreter hangs in tracing on JAX 0.6.2 (Python 3.10); 0.7.2, 0.8.3, 0.9.2 and 0.10.2 run the same three tests in 29-39 s. The interpreter tests are skipped below 0.7.
+- Test time alone on a CPU with 4 cores: kernel file 794 -> 128-139 s, sharding file 890 -> 98-104 s. It is all compile time (a run takes 0.1 s), so what counts is the number of distinct kernels; `jax_disable_most_optimizations` saves only 10-30%. Skipped on Python 3.10: 3 s and 2 s.
+- 11 bugs planted in the kernel, the slabs, the halos and the adjoint were all caught by the smaller suite (O/pallas/mutate.py).
+- Chip: 21 passed, 1 skipped (a test of other platforms); step 8.98 ms (clean3).
