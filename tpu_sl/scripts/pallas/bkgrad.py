@@ -1,13 +1,14 @@
 """Value and gradient of one transport. bkgrad.py GRID L C NAME:key=val,..."""
 import sys,json,time,jax,numpy as np,jax.numpy as jnp, flow
-from dinosaur import semi_lagrangian as sl
+from dinosaur import semi_lagrangian as sl, semi_lagrangian_pallas as sp
 g,z,F,*q=flow.setup(sys.argv[1],int(sys.argv[2]),int(sys.argv[3])); N=8; q=tuple(q)
 for spec in sys.argv[4:]:
-  name,rest=spec.split(':'); kw=dict(order='cubic',vertical_order='cubic',method='pallas'); w=2
+  name,rest=spec.split(':'); kw=dict(order='cubic',vertical_order='cubic',method='pallas'); w=2; jax.clear_caches()
   for kv in filter(None,rest.split(',')):
     k,v=kv.split('=')
     if k=='w': w=int(v)
     elif k=='lim': kw['limiter']='quasi_monotone'
+    elif k in('_COMPACT','_ADJOINT_COMPACT'): assert hasattr(sp,k); setattr(sp,k,bool(int(v)))
     elif k=='v': kw['vertical_order']=v
     else: kw[k]=v
   kw.update(max_lat_shift=w,max_vertical_shift=w); f=lambda F,q: sl.interpolate_3d(F,g,*q,z,**kw)
