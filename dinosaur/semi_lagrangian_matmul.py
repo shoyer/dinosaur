@@ -40,6 +40,7 @@ from typing import Literal, NamedTuple
 
 from dinosaur import jax_numpy_utils
 from dinosaur import lagrange_interpolation
+from dinosaur import semi_lagrangian_streamed
 from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
@@ -136,6 +137,11 @@ _TPU_WINDOW_LOOKUP = False
 # reading only the levels that enter it, instead of slicing the whole window
 # out of the projected field for every block of query levels.
 _TPU_RING_WINDOW = False
+
+# Whether single-device calls use `semi_lagrangian_streamed` on TPU where it
+# applies (no limiter, no trilinear output).
+_TPU_STREAMED = False
+_TPU_STREAMED_WIND_BLOCK = 2
 
 # TPU (8, 128) tiling of 32-bit arrays: the minor axis is padded to a multiple
 # of 128 lanes and the second-minor axis to a multiple of 8 sublanes. Buffer
@@ -3293,6 +3299,34 @@ def interpolate_3d_grid(
       limited_channel_start=limited_channel_start,
       trilinear_channel_start=trilinear_channel_start,
   )
+  if (
+      _TPU_STREAMED
+      and mesh is None
+      and lagrange_interpolation.targets_tpu(grid)
+      and (limiter is None or limited_channel_start >= fields_4d.shape[0])
+      and trilinear_channel_start is None
+      and lon.shape[0] > 1
+  ):
+    (values,) = semi_lagrangian_streamed.interpolate(
+        [
+            semi_lagrangian_streamed.Source(
+                lagrange_interpolation.extend_with_pole_halo(fields_4d, grid),
+                sigma_nodes,
+                vertical_order,
+            )
+        ],
+        grid,
+        lon,
+        sin_lat,
+        sigma,
+        order=order,
+        lat_bounds=(lat_lo, lat_hi),
+        level_bounds=[(sig_lo, sig_hi)],
+        max_lat_shift=max_lat_shift,
+        max_vertical_shift=max_vertical_shift,
+        lon_precision=_TPU_LON_PRECISION or lax.Precision.HIGHEST,
+    )
+    return values, None
   if mesh is None:
     return _matmul_3d_local(
         _LocalBuffer(
@@ -3737,6 +3771,25 @@ def interpolate_3d_wind_and_sigma_dot(
   if mesh is None:
     wind_ext = lagrange_interpolation.extend_with_pole_halo(wind, grid)
     sd_ext = lagrange_interpolation.extend_with_pole_halo(sd_4d, grid)
+    if _TPU_STREAMED and lagrange_interpolation.targets_tpu(grid):
+      wind_mid, sd_mid = semi_lagrangian_streamed.interpolate(
+          [
+              semi_lagrangian_streamed.Source(wind_ext, centers_jax, 'linear'),
+              semi_lagrangian_streamed.Source(sd_ext, boundaries_jax, 'linear'),
+          ],
+          grid,
+          lon,
+          sin_lat,
+          sigma,
+          order='linear',
+          lat_bounds=lat_bounds,
+          level_bounds=[centers_bounds, boundaries_bounds],
+          max_lat_shift=max_lat_shift,
+          max_vertical_shift=max_vertical_shift,
+          b_len=_TPU_STREAMED_WIND_BLOCK,
+          lon_precision=_TPU_LON_PRECISION or lax.Precision.HIGHEST,
+      )
+      return wind_mid, sd_mid[0]
     return _matmul_3d_wind_and_sigma_dot_local(
         wind_ext,
         sd_ext,

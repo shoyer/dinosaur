@@ -520,7 +520,7 @@ def latitude_cell_window(
     grid: the horizontal grid.
     order: horizontal interpolation order.
     first_cell: [rows] first allowed cell of the halo-extended latitude axis.
-    num_cells: number of allowed cells; all must be usable by the stencil.
+    num_cells: number of allowed cells.
     dtype: dtype of the query latitudes.
     include_linear_fractions: as for `horizontal_stencil`.
   """
@@ -530,17 +530,25 @@ def latitude_cell_window(
       dtype=dtype,
   )
   c_min = -int(_stencil_offsets(order)[0])
+  c_max = c_min + table.shape[0] - 1
   edges = jnp.asarray(phi_extended, dtype=dtype)
+  cells = [first_cell + n for n in range(num_cells)]
+  # Windows may extend beyond the usable cells, which no query lies in.
   return CellWindow(
       edges=tuple(
-          edges[first_cell + n][:, jnp.newaxis] for n in range(1, num_cells)
+          jnp.where(
+              cell <= c_min,
+              -jnp.inf,
+              jnp.where(cell > c_max, jnp.inf, edges[jnp.clip(cell, 0, c_max)]),
+          ).astype(dtype)[:, jnp.newaxis]
+          for cell in cells[1:]
       ),
       constants=tuple(
           tuple(
-              table[first_cell - c_min + n, col][:, jnp.newaxis]
+              table[jnp.clip(cell, c_min, c_max) - c_min, col][:, jnp.newaxis]
               for col in range(table.shape[1])
           )
-          for n in range(num_cells)
+          for cell in cells
       ),
   )
 
