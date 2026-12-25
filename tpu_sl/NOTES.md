@@ -103,3 +103,9 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 | all + horizontal noise (277 m/s) | 3.14 | 4.68 | 1.0e-3 / 1.0e-3 | 1.0e-3 / 1.0e-3 |
 | random anywhere in the window | 3.07 | | | |
 [M wind1]. Worst / typical = 1.4 (1.8 with limiter). Max difference pallas-gather away from the poles 9.4e-6. Polar rows: thinning is visible only where gather is nearly exact (no wind at the pole: gather just copies the field, thinned rows still interpolate, 7.8e-5 rms per step, max 1e-3), below the 5e-4 of a typical step.
+
+## Second kernel design and the bound (coordinator item 2)
+- **Compact ring** (each source row stored once, lanes rotated at every load, ~10x less VMEM; the current design stores rotated copies) [M cmp1], one 5-channel transport TL127, forward / value+gradient ms: w2 extended 3.34 / 11.68, compact **8.19 / 20.67** (slower); with limiter 4.06 / 18.39 vs 8.37 / 37.20; w6 compact 8.41 / 20.05, extended 9.17 forward (pl-bat1) and its **adjoint does not compile** (VMEM OOM, one channel needs two 10.5 MB rings). TL63 not measured (job hit its limit). So: compact only when the extended ring of one channel does not fit.
+- **Vector unit rates [M vpu1]**: independent multiply-adds in registers peak at 3.2 ops/ns; the row loop of the kernel (5 channels x 6 columns: 31 loads, 35 mul, 30 add) takes 21.4 ns = 3.0 arithmetic ops/ns, i.e. at the arithmetic peak; with 1 channel only 0.9. A lane rotation by a traced amount costs ~20 ns (86 ns for 4 with 4 adds), a sublane roll ~2 ns; an iteration costs >= 7.3 ns.
+- **Reach [C reach.py]**: registers of 1024 queries: 1024 of them at TL127 L32; mean loops lon 5.5 x lat 4.7 x level 7.0 = 180 cells, against 64 for one query.
+- Window 6 [M wind2], ms, 3 channels (+limiter): typical 4.97 (5.34), jet 4.82, all combined 7.28 (9.11), random anywhere in the window 39.1 (not a realistic flow). Errors as at window 2.
