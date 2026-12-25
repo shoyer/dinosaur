@@ -76,6 +76,7 @@ import jax.numpy as jnp
 import numpy as np
 
 Array = typing.Array
+P = jax.sharding.PartitionSpec
 
 _LANES = 128
 _SUBLANES = 8
@@ -104,8 +105,7 @@ class _Source:
   """Channels on one set of vertical nodes.
 
   Attributes:
-    values: [channel, level, longitude_nodes, n_lat_ext] fields, extended by
-      the pole halo.
+    values: [channel, level, longitude, latitude] fields.
     nodes: [level] vertical nodes.
     order: vertical interpolation order.
     limited_start: first channel the quasi-monotone limiter applies to.
@@ -128,6 +128,24 @@ class _Source:
         values=self.values[start:stop],
         limited_start=min(max(self.limited_start - start, 0), stop - start),
     )
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Block:
+  """The arrival rows and levels to interpolate: all of them, or a shard's.
+
+  Attributes:
+    segments: the arrival rows, numbered from the first one of the block.
+    rows: [row] global latitude rows of the arrival rows.
+    levels: [level] global levels of the arrival levels.
+    row_origin: latitude row of the first row of the sources, relative to the
+      first arrival row.
+  """
+
+  segments: tuple[_Segment, ...]
+  rows: Array
+  levels: Array
+  row_origin: int
 
 
 class _Queries(NamedTuple):
@@ -184,14 +202,17 @@ def _lon_displacement(
 
 
 def _latitude_table(
-    grid: spherical_harmonic.Grid, order: str, shift: int, dtype: jnp.dtype
+    grid: spherical_harmonic.Grid,
+    order: str,
+    rows: Array,
+    shift: int,
+    dtype: jnp.dtype,
 ) -> jax.Array:
-  """[row, column] constants of the cells in each arrival row's window.
+  """[row, column] constants of the cells in the windows of arrival `rows`.
 
   The columns are those of a `CellWindow` (`_unpack_window`). Cells are numbered
   relative to the one that starts at the arrival row.
   """
-  rows = np.arange(grid.latitude_nodes, dtype=np.int32)
   rows = rows + lagrange_interpolation.HALO_WIDTH
   window = lagrange_interpolation.latitude_cell_window(
       grid, order, rows - shift, 2 * shift + 1, dtype
@@ -200,31 +221,30 @@ def _latitude_table(
   for constants in window.constants:
     constants = list(constants)
     index = _cell_column(order)
-    constants[index] = constants[index] - rows[:, np.newaxis]
+    constants[index] = constants[index] - rows[:, jnp.newaxis]
     columns += constants
   return jnp.concatenate(columns, axis=1).astype(dtype)
 
 
 def _level_table(
-    source: _Source, num_levels: int, shift: int, dtype: jnp.dtype
+    source: _Source, levels: Array, shift: int, dtype: jnp.dtype
 ) -> jax.Array:
-  """[level, column] constants of the cells in each arrival level's window.
+  """[level, column] constants of the cells in the windows of arrival `levels`.
 
   The columns are the clamp bounds, those of a `CellWindow`, and the arrival
   level.
   """
-  levels = np.arange(num_levels, dtype=np.int32)
   bounds = lagrange_interpolation.level_clamp_bounds(
-      source.nodes, num_levels, shift, dtype
+      source.nodes, source.nodes.shape[0], shift, dtype
   )
   edges, constants = lagrange_interpolation.level_cell_windows(
       source.nodes, source.order, levels, shift, dtype
   )
   columns = [
-      *(x[:, jnp.newaxis] for x in bounds),
+      *(x[levels, jnp.newaxis] for x in bounds),
       edges[:, 1:],
-      constants.reshape(num_levels, -1),
-      levels[:, np.newaxis],
+      constants.reshape(constants.shape[0], -1),
+      levels[:, jnp.newaxis],
   ]
   return jnp.concatenate([x.astype(dtype) for x in columns], axis=1)
 
@@ -770,6 +790,7 @@ def _run_kernel(
     queries: Sequence[jax.Array],
     lat_table: jax.Array,
     layout: _KernelLayout,
+    block: _Block,
     interpret: bool,
 ) -> list[jax.Array]:
   """Interpolates all arrival rows, giving [channel, level, row, lon].
@@ -779,10 +800,10 @@ def _run_kernel(
     queries: the lifted `_Queries`.
     lat_table: the `_latitude_table`.
     layout: static geometry of the kernel.
+    block: the part of the grid to interpolate.
     interpret: whether to run the Pallas interpreter.
   """
   lift = layout.lift
-  num_levels = lift.num_levels
   num_rows = lat_table.shape[0]
   registers = lift.registers
   window_rows = layout.window_rows
@@ -791,7 +812,7 @@ def _run_kernel(
   def lift_source(source: _Source) -> jax.Array:
     """[step, channel * M * P * 8, 128]."""
     x = source.values.transpose(1, 0, 3, 2)  # [level, channel, row, lon]
-    x = _source_steps(x, layout)
+    x = _source_steps(x, layout, block.row_origin)
     y = lift(x[: lift.m * _SUBLANES])
     shape = y.shape[:2]
     if x.shape[0] > lift.m * _SUBLANES:
@@ -835,10 +856,13 @@ def _run_kernel(
     add(x, arrival_row)
   add(lat_table[:, jnp.newaxis], arrival_row)
   for source, static in zip(sources, layout.sources):
-    table = _level_table(source, num_levels, layout.level_shift, jnp.float32)
+    table = _level_table(
+        source, block.levels, layout.level_shift, jnp.float32
+    )
     add(lift_levels(table), lambda step: 0)
     if static.has_reference:
-      add(lift_levels(source.reference[:, jnp.newaxis]), lambda step: 0)
+      reference = source.reference[block.levels, jnp.newaxis]
+      add(lift_levels(reference), lambda step: 0)
 
   channels = sum(s.channels for s in layout.sources)
   shape = (num_rows, channels * registers * _SUBLANES, _LANES)
@@ -932,18 +956,22 @@ def _kept_lons(segments: Sequence[_Segment]) -> np.ndarray:
   )
 
 
-def _source_steps(x: jax.Array, layout: _KernelLayout) -> jax.Array:
-  """Source rows `[..., extended row, lon]` in the order the kernel reads them."""
+def _source_steps(
+    x: jax.Array, layout: _KernelLayout, row_origin: int
+) -> jax.Array:
+  """Source rows `[..., row, lon]` in the order the kernel reads them.
+
+  Row 0 of `x` is `row_origin` rows from the first arrival row.
+  """
   n_rows, n_lon = x.shape[-2:]
-  halo = lagrange_interpolation.HALO_WIDTH
-  first = halo - layout.lat_shift - _below(layout.order)
+  first = -row_origin - layout.lat_shift - _below(layout.order)
   leading = [(0, 0)] * (x.ndim - 2)
   steps = []
   for segment in layout.segments:
     start = segment.start + first
     stop = segment.stop + first + layout.window_rows - 1
     y = x[..., max(start, 0) : min(stop, n_rows), :]
-    # Rows beyond the extended axis belong to windows but to no stencil.
+    # Rows beyond the pole halo belong to windows but to no stencil.
     pad = (max(-start, 0), max(stop - n_rows, 0))
     y = jnp.pad(y, leading + [pad, (0, 0)])
     stride = n_lon // segment.kept_lons
@@ -1025,25 +1053,37 @@ def _channel_chunks(
   ]
 
 
-def _interpolate(
+def _interpolate_block(
     sources: Sequence[_Source],
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
     sigma: jax.Array,
+    block: _Block,
     *,
     order: str,
-    max_lat_shift: int,
-    max_vertical_shift: int,
+    lat_shift: int,
+    level_shift: int,
 ) -> list[jax.Array]:
   """Interpolates every source at queries [level, longitude, latitude].
 
-  Returns, per source, [channel, level, longitude, latitude] values.
+  Args:
+    sources: the fields, with the rows (including the pole halo) and levels that
+      the windows of the block's queries reach.
+    grid: the horizontal grid.
+    lon: query longitudes, at all arrival longitudes.
+    sin_lat: sine of the query latitudes.
+    sigma: vertical positions of the queries.
+    block: the arrival rows and levels.
+    order: horizontal interpolation order.
+    lat_shift: latitude window half-width.
+    level_shift: vertical window half-width.
+
+  Returns:
+    Per source, [channel, level, longitude, latitude] values.
   """
-  lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift)
-  level_shift = lagrange_interpolation.effective_window_shift(max_vertical_shift)
+  segments = block.segments
   lon_shift = _max_lon_shift(lat_shift)
-  segments = _segments(grid, lat_shift, lon_shift)
   num_levels, n_lon, _ = lon.shape
   lon, sin_lat, sigma = [
       _to_thinned_order(jnp.swapaxes(x, 1, 2), segments)
@@ -1058,11 +1098,13 @@ def _interpolate(
       lon=_lon_displacement(grid, lon, kept_lons, arrival),
       lat=jnp.clip(
           lagrange_interpolation.latitude_from_sin(sin_lat),
-          *(jnp.asarray(bound)[:, jnp.newaxis] for bound in lat_bounds),
+          *(jnp.asarray(x)[block.rows, jnp.newaxis] for x in lat_bounds),
       ),
       sigma=sigma,
   )
-  lat_table = _latitude_table(grid, order, lat_shift, sin_lat.dtype)
+  lat_table = _latitude_table(
+      grid, order, block.rows, lat_shift, sin_lat.dtype
+  )
   lift = _Lift.create(num_levels, n_lon)
   layout = functools.partial(
       _KernelLayout,
@@ -1099,6 +1141,7 @@ def _interpolate(
         lifted_queries,
         lat_table,
         layout(sources=tuple(static(s) for s in chunk_sources)),
+        block,
         interpret,
     )
     for g, result in zip(indices, results):
@@ -1109,6 +1152,215 @@ def _interpolate(
       ).swapaxes(2, 3)
       for p in parts
   ]
+
+
+def _local_segments(
+    segments: Sequence[_Segment], start: int, stop: int
+) -> tuple[_Segment, ...]:
+  """The part of the segments within rows `[start, stop)`, numbered from there."""
+  clipped = [
+      _Segment(max(s.start, start) - start, min(s.stop, stop) - start, s.kept_lons)
+      for s in segments
+  ]
+  return tuple(s for s in clipped if s.start < s.stop)
+
+
+def _slice_with_edges(
+    x: jax.Array, axis: int, start: Array, size: int, pad: int
+) -> jax.Array:
+  """`x[start:start + size]` along `axis`, up to `pad` beyond either end."""
+  width = [(0, 0)] * x.ndim
+  width[axis] = (pad, pad)
+  x = jnp.pad(x, width, mode='edge')
+  return lax.dynamic_slice_in_dim(x, start + pad, size, axis)
+
+
+def _interpolate_shard(
+    values: Sequence[jax.Array],
+    queries: Sequence[jax.Array],
+    make_sources,
+    grid: spherical_harmonic.Grid,
+    *,
+    order: str,
+    lat_shift: int,
+    level_shift: int,
+) -> list[jax.Array]:
+  """`_interpolate` of one shard, called inside a `shard_map`.
+
+  Args:
+    values: per source, the shard's [channel, level, lon, lat] block.
+    queries: the shard's `(lon, sin_lat, sigma)`.
+    make_sources: function from `values` with halos to a list of `_Source`.
+    grid: the horizontal grid.
+    order: horizontal interpolation order.
+    lat_shift: latitude window half-width.
+    level_shift: vertical window half-width.
+  """
+  mesh = grid.spmd_mesh
+  x_shards, y_shards = mesh.shape['x'], mesh.shape['y']
+  z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
+  num_levels, num_lons, num_rows = queries[0].shape
+  if x_shards > 1:
+    # The kernel relies on longitude being periodic, so every shard along 'x'
+    # interpolates all longitudes.
+    queries = [lax.all_gather(q, 'x', axis=1, tiled=True) for q in queries]
+
+  # Latitude rows `first_row - lat_halo` to `first_row + num_rows + lat_halo`.
+  lat_halo = lat_shift + lagrange_interpolation.HALO_WIDTH
+  # Levels `first_level - level_halo` to `first_level + num_levels + level_halo`.
+  level_halo = level_shift + 2 if z_shards > 1 else 0
+  first_row, first_level = 0, 0
+  extended = []
+  for x in values:
+    total_levels = x.shape[1] * z_shards
+    x, first_row, origin = (
+        semi_lagrangian_matmul._gather_longitude_and_lat_halo(  # pylint: disable=protected-access
+            x, grid, lat_shift, x_shards
+        )
+    )
+    if isinstance(origin, int):  # All rows: the halo doesn't fit in a shard.
+      x = _slice_with_edges(
+          x, 3, first_row - lat_shift, num_rows + 2 * lat_halo, lat_shift
+      )
+    x, first_level, _, halo = semi_lagrangian_matmul._gather_z_with_halo(  # pylint: disable=protected-access
+        x,
+        z_shards=z_shards,
+        n_src=total_levels,
+        n_src_padded=total_levels,
+        n_query=num_levels * z_shards,
+        n_query_loc=num_levels,
+        max_vertical_shift=level_shift,
+    )
+    if level_halo and not halo:  # All levels, likewise.
+      x = _slice_with_edges(
+          x,
+          1,
+          first_level - level_halo,
+          num_levels + 2 * level_halo,
+          level_halo,
+      )
+    extended.append(x)
+
+  # The halo levels take part in the kernel's register layout, so they are
+  # interpolated too, at the departure points of the nearest level.
+  pad = [(level_halo, level_halo), (0, 0), (0, 0)]
+  queries = [jnp.pad(q, pad, mode='edge') for q in queries]
+  all_levels = num_levels * z_shards
+  levels = first_level - level_halo + jnp.arange(queries[0].shape[0])
+  levels = jnp.clip(levels, 0, all_levels - 1).astype(jnp.int32)
+  rows = first_row + jnp.arange(num_rows, dtype=jnp.int32)
+
+  # The kernel's layout is static, but depends on the thinning of the rows.
+  segments = _segments(grid, lat_shift, _max_lon_shift(lat_shift))
+  shard_segments = [
+      _local_segments(segments, n * num_rows, (n + 1) * num_rows)
+      for n in range(y_shards)
+  ]
+  distinct = sorted(set(shard_segments), key=shard_segments.index)
+
+  def branch(segments):
+    def run(extended, queries, rows, levels):
+      return _interpolate_block(
+          make_sources(extended),
+          grid,
+          *queries,
+          _Block(segments, rows, levels, row_origin=-lat_halo),
+          order=order,
+          lat_shift=lat_shift,
+          level_shift=level_shift,
+      )
+
+    return run
+
+  operands = (extended, queries, rows, levels)
+  if len(distinct) == 1:
+    results = branch(distinct[0])(*operands)
+  else:
+    index = np.array([distinct.index(s) for s in shard_segments])
+    results = lax.switch(
+        jnp.asarray(index)[lax.axis_index('y')],
+        [branch(s) for s in distinct],
+        *operands,
+    )
+  results = [r[:, level_halo : level_halo + num_levels] for r in results]
+  if x_shards > 1:
+    start = lax.axis_index('x') * num_lons
+    results = [
+        lax.dynamic_slice_in_dim(r, start, num_lons, axis=2) for r in results
+    ]
+  return results
+
+
+def _interpolate(
+    sources: Sequence[_Source],
+    grid: spherical_harmonic.Grid,
+    lon: jax.Array,
+    sin_lat: jax.Array,
+    sigma: jax.Array,
+    *,
+    order: str,
+    max_lat_shift: int,
+    max_vertical_shift: int,
+) -> list[jax.Array]:
+  """Interpolates every source at queries [level, longitude, latitude].
+
+  Returns, per source, [channel, level, longitude, latitude] values.
+  """
+  kwargs = dict(
+      order=order,
+      lat_shift=lagrange_interpolation.effective_window_shift(max_lat_shift),
+      level_shift=lagrange_interpolation.effective_window_shift(
+          max_vertical_shift
+      ),
+  )
+  mesh = semi_lagrangian_matmul.spatial_mesh(grid)
+  if mesh is None:
+    segments = _segments(
+        grid, kwargs['lat_shift'], _max_lon_shift(kwargs['lat_shift'])
+    )
+    block = _Block(
+        segments,
+        rows=np.arange(grid.latitude_nodes, dtype=np.int32),
+        levels=np.arange(lon.shape[0], dtype=np.int32),
+        row_origin=-lagrange_interpolation.HALO_WIDTH,
+    )
+    sources = [
+        dataclasses.replace(
+            s,
+            values=lagrange_interpolation.extend_with_pole_halo(s.values, grid),
+        )
+        for s in sources
+    ]
+    return _interpolate_block(sources, grid, lon, sin_lat, sigma, block, **kwargs)
+
+  z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
+  query_spec = P(z_axis, 'x', 'y')
+  value_spec = P(None, z_axis, 'x', 'y')
+  constants = [(s.nodes, s.reference) for s in sources]
+
+  def function(values, queries, constants):
+    def make_sources(values):
+      return [
+          dataclasses.replace(s, values=x, nodes=nodes, reference=reference)
+          for s, x, (nodes, reference) in zip(sources, values, constants)
+      ]
+
+    return _interpolate_shard(values, queries, make_sources, grid, **kwargs)
+
+  return jax.shard_map(
+      function,
+      mesh=mesh,
+      in_specs=(
+          [value_spec] * len(sources),
+          [query_spec] * 3,
+          jax.tree.map(lambda _: P(), constants),
+      ),
+      out_specs=[value_spec] * len(sources),
+      axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
+      # The scratch memory of the Pallas interpreter has no axis types. They only
+      # matter for differentiation, which doesn't reach this function.
+      check_vma=False,
+  )([s.values for s in sources], [lon, sin_lat, sigma], constants)
 
 
 def _with_matmul_gradient(function, reference):
@@ -1132,8 +1384,9 @@ def _is_supported(
     grid: spherical_harmonic.Grid, lon: jax.Array, *arrays: jax.Array
 ) -> bool:
   """Whether the kernel applies; otherwise 'matmul' is used."""
+  mesh = semi_lagrangian_matmul.spatial_mesh(grid)
   return (
-      grid.spmd_mesh is None
+      lon.shape[0] % semi_lagrangian_matmul.mesh_z_shards(mesh) == 0
       and grid.nodal_padding == (0, 0)
       and grid.longitude_nodes >= 32
       and grid.latitude_nodes >= 16
@@ -1161,8 +1414,8 @@ def interpolate_3d_grid(
 ) -> tuple[jax.Array, jax.Array | None]:
   """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
 
-  Falls back to that function on a sharded grid, for dtypes other than float32
-  and for fewer than 8 levels.
+  Falls back to that function on a grid with nodal padding, for dtypes other than
+  float32 and for fewer than 8 levels.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start
@@ -1206,7 +1459,6 @@ def interpolate_3d_grid(
     if reference is not None:
       reference = jnp.asarray(reference, jnp.float32)
       reference = reference - reference.mean()
-    extended = lagrange_interpolation.extend_with_pole_halo(fields, grid)
     run = functools.partial(
         _interpolate,
         grid=grid,
@@ -1217,7 +1469,7 @@ def interpolate_3d_grid(
         max_vertical_shift=max_vertical_shift,
     )
     (values,) = run(
-        [_Source(extended, nodes, vertical_order, limited_start, reference)],
+        [_Source(fields, nodes, vertical_order, limited_start, reference)],
         order=order,
     )
     if trilinear_channel_start is None:
@@ -1230,9 +1482,9 @@ def interpolate_3d_grid(
       return values, values[trilinear_channel_start:]
     if trilinear_channel_start >= num_channels:
       return values, values[:0]
-    extended = extended[trilinear_channel_start:]
+    fields = fields[trilinear_channel_start:]
     (trilinear,) = run(
-        [_Source(extended, nodes, 'linear', extended.shape[0])], order='linear'
+        [_Source(fields, nodes, 'linear', fields.shape[0])], order='linear'
     )
     return values, trilinear
 
@@ -1289,7 +1541,7 @@ def interpolate_3d_wind_and_sigma_dot(
   def function(wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries):
     sources = [
         _Source(
-            lagrange_interpolation.extend_with_pole_halo(x, grid),
+            x,
             jnp.asarray(nodes, jnp.float32),
             'linear',
             x.shape[0],
