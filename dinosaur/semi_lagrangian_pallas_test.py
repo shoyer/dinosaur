@@ -22,6 +22,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from dinosaur import lagrange_interpolation
 from dinosaur import semi_lagrangian
 from dinosaur import semi_lagrangian_pallas
 from dinosaur import spherical_harmonic
@@ -43,7 +44,7 @@ def _nodes(levels):
   return (boundaries[1:] + boundaries[:-1]) / 2, boundaries
 
 
-def _setup(grid, levels, channels, *, cells=1.0, zonal=1.0, seed=0):
+def _setup(grid, levels, channels, *, cells=1.0, seed=0):
   """Random fields, and departure points of a smooth flow plus noise.
 
   Points are displaced by up to `cells` rows, whatever the direction.
@@ -68,7 +69,7 @@ def _setup(grid, levels, channels, *, cells=1.0, zonal=1.0, seed=0):
   )
   distance = np.tan(row * cells * (0.7 * np.sin(2 * lon + lat) + noise(0.3)))
   direction = lon - lat + noise(0.5)
-  u = zonal * distance * np.cos(direction)
+  u = distance * np.cos(direction)
   v = distance * np.sin(direction)
   point = (
       arrival[:, np.newaxis]
@@ -85,8 +86,11 @@ def _setup(grid, levels, channels, *, cells=1.0, zonal=1.0, seed=0):
   return to_jax(fields), jax.tree.map(to_jax, queries), centers
 
 
+@functools.partial(jax.jit, static_argnums=(0, 2, 4))
 def _reference(interpolate, fields, grid, queries, shift):
-  """Interpolates by 'gather' from the thinned rows the kernel uses.
+  """Interpolates by 'gather' what the kernel does.
+
+  That is, from the same thinned rows and at the same clamped longitudes.
 
   Args:
     interpolate: function of (fields, grid, queries), for grid-aligned queries.
@@ -98,24 +102,31 @@ def _reference(interpolate, fields, grid, queries, shift):
   Returns:
     The [..., lon, lat] outputs of `interpolate`.
   """
-  segments = semi_lagrangian_pallas._segments(
-      grid, shift, semi_lagrangian_pallas._max_lon_shift(shift)
-  )
+  lon_shift = semi_lagrangian_pallas._max_lon_shift(shift)
+  segments = semi_lagrangian_pallas._segments(grid, shift, lon_shift)
   result = None
   for segment in segments:
     stride = grid.longitude_nodes // segment.kept_lons
     kept = _grid(segment.kept_lons, grid.latitude_nodes)
     for first in range(stride):
       thinned = jax.tree.map(lambda x: x[..., ::stride, :], fields)  # pylint: disable=cell-var-from-loop
-      points = jax.tree.map(lambda x: x[..., first::stride, :], queries)  # pylint: disable=cell-var-from-loop
-      out = interpolate(thinned, kept, points)
+      lon, *points = [x[..., first::stride, :] for x in queries]
+      arrival = kept.nodal_axes[0][:, np.newaxis].astype(np.float32)
+      limit = 2 * np.pi * lon_shift / segment.kept_lons
+      change = (lon - arrival + np.pi) % (2 * np.pi) - np.pi
+      if limit < np.pi:
+        lon = arrival + jnp.clip(change, -limit, limit)
+      out = interpolate(thinned, kept, (lon, *points))
       if result is None:
         result = jax.tree.map(
-            lambda x: np.zeros(x.shape[:-2] + grid.nodal_shape), out
+            lambda x: jnp.zeros(x.shape[:-2] + grid.nodal_shape), out
         )
       rows = np.s_[segment.start : segment.stop]
-      for x, y in zip(jax.tree.leaves(result), jax.tree.leaves(out)):
-        x[..., first::stride, rows] = y[..., rows]
+      result = jax.tree.map(
+          lambda x, y: x.at[..., first::stride, rows].set(y[..., rows]),  # pylint: disable=cell-var-from-loop
+          result,
+          out,
+      )
   return result
 
 
@@ -131,14 +142,14 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       # Several longitudes per lane, several levels per sublane.
       dict(order='cubic', vertical_order='cubic', n_lon=256, levels=16, shift=1),
       # Displacements beyond the window are clamped.
-      dict(order='cubic', vertical_order='cubic', cells=4, zonal=0.2),
+      dict(order='cubic', vertical_order='cubic', cells=4),
+      dict(order='linear', vertical_order='linear', n_lon=64, cells=12),
   )
   def test_matches_gather(
-      self, order, vertical_order, shift=2, n_lon=128, levels=8, cells=1.0, zonal=1.0
+      self, order, vertical_order, shift=2, n_lon=128, levels=8, cells=1.0
   ):
     grid = _grid(n_lon, 32)
-    cells = {'cells': cells, 'zonal': zonal}
-    fields, queries, nodes = _setup(grid, levels, 2, **cells)
+    fields, queries, nodes = _setup(grid, levels, 2, cells=cells)
 
     def interpolate(fields, grid, queries, method='gather'):
       return semi_lagrangian.interpolate_3d(
@@ -155,9 +166,6 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
     expected = _reference(interpolate, fields, grid, queries, shift)
     actual = interpolate(fields, grid, queries, 'pallas')
-    if cells['cells'] > shift:
-      # Displacements across a pole, too far to represent, may differ.
-      expected, actual = expected[..., 6:-6], actual[..., 6:-6]
     np.testing.assert_allclose(actual, expected, atol=2e-3)
 
   @parameterized.parameters(False, True)
@@ -239,35 +247,99 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       actual = run()
     np.testing.assert_array_equal(actual, expected)
 
-  def test_gradient_matches_matmul(self):
+  @parameterized.parameters(
+      dict(limiter=None),
+      dict(limiter='quasi_monotone'),
+      # Many queries are clamped, in every direction.
+      dict(limiter=None, cells=4),
+  )
+  def test_gradient(self, limiter, cells=1.0):
+    """The backward pass is the transpose of the derivative of the forward."""
     grid = _grid(64, 32)
-    fields, queries, nodes = _setup(grid, 8, 2)
+    fields, queries, nodes = _setup(grid, 8, 2, cells=cells)
+    reference = None if limiter is None else 100 * nodes**2
 
-    def loss(fields, queries, method):
-      out = semi_lagrangian.interpolate_3d(
+    def interpolate(fields, grid, queries, method='gather'):
+      return semi_lagrangian._interpolate_3d_mixed(
           fields,
           grid,
           *queries,
           nodes,
           order='cubic',
           vertical_order='cubic',
-          limiter='quasi_monotone',
-          limiter_bound_reference=nodes,
+          limiter=limiter,
+          limited_channel_start=1,
+          trilinear_channel_start=1,
+          limiter_bound_reference=reference,
           method=method,
           max_lat_shift=2,
           max_vertical_shift=2,
       )
-      return (0.5 * out**2).mean()
 
-    expected, actual = [
-        jax.grad(loss, argnums=(0, 1))(fields, queries, method)
-        for method in ('matmul', 'pallas')
-    ]
-    # Not exact where sources are thinned.
-    inner = np.s_[..., 9:-9]
-    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
-      x, y = x[inner], y[inner]
-      np.testing.assert_allclose(x, y, atol=1e-3 * np.abs(y).max())
+    def forward(inputs):
+      return _reference(interpolate, inputs[0], grid, inputs[1:], 2)
+
+    self._check_transpose(
+        forward,
+        lambda inputs: interpolate(inputs[0], grid, inputs[1:], 'pallas'),
+        (fields, *queries),
+    )
+
+  def test_midpoint_winds_gradient(self):
+    grid = _grid(64, 32)
+    fields, queries, _ = _setup(grid, 8, 3, cells=1.5)
+    rng = np.random.default_rng(1)
+    sigma_dot = rng.standard_normal((9,) + grid.nodal_shape)
+    inputs = (fields, jnp.asarray(sigma_dot, jnp.float32), *queries)
+
+    def interpolate(module, fields, grid, queries):
+      return module.interpolate_3d_wind_and_sigma_dot(
+          *fields,
+          grid,
+          *queries,
+          *_nodes(8),
+          max_lat_shift=1,
+          max_vertical_shift=1,
+      )
+
+    def gather(fields, grid, queries):
+      return lagrange_interpolation.interpolate_3d_wind_and_sigma_dot_gather(
+          *fields,
+          grid,
+          *queries,
+          *_nodes(8),
+          max_lat_shift=1,
+          max_vertical_shift=1,
+      )
+
+    self._check_transpose(
+        lambda x: _reference(gather, x[:2], grid, x[2:], 1),
+        lambda x: interpolate(semi_lagrangian_pallas, x[:2], grid, x[2:]),
+        inputs,
+    )
+
+  def _check_transpose(self, reference, function, inputs):
+    """Compares `<J v, w>`, by `reference`, to `<v, J^T w>`, by `function`."""
+    rng = np.random.default_rng(2)
+    normal = lambda x: jnp.asarray(rng.standard_normal(x.shape), x.dtype)
+    outputs, vjp = jax.vjp(jax.jit(function), inputs)
+    w = jax.tree.map(normal, outputs)
+    (gradient,) = vjp(w)
+
+    def dot(xs, ys):
+      products = jax.tree.map(lambda x, y: np.vdot(x, y), xs, ys)
+      return sum(jax.tree.leaves(products))
+
+    jvp = jax.jit(lambda v: jax.jvp(reference, (inputs,), (v,))[1])
+    for n, x in enumerate(inputs):
+      v = [jnp.zeros_like(y) for y in inputs]
+      v[n] = normal(x)
+      jv = jvp(tuple(v))
+      scale = np.sqrt(dot(jv, jv) * dot(w, w))
+      with self.subTest(f'input {n}'):
+        np.testing.assert_allclose(
+            dot(jv, w), dot(v[n], gradient[n]), atol=2e-5 * scale
+        )
 
   def test_unsupported_inputs_fall_back(self):
     grid = _grid(64, 32)

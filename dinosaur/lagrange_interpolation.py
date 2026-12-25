@@ -791,9 +791,19 @@ def cell_bounds_2d(f_buf: jax.Array) -> tuple[jax.Array, jax.Array]:
   return lo, hi
 
 
-def cell_bounds_3d(f_buf: jax.Array) -> tuple[jax.Array, jax.Array]:
-  """Bracketing-cell (min, max) of 2✕2✕2 on [C, L_buf, N_lon, N_lat_buf]."""
-  lo, hi = cell_bounds_2d(f_buf)
+def cell_bounds_3d(
+    f_buf: jax.Array, *, include_longitude: bool = True
+) -> tuple[jax.Array, jax.Array]:
+  """Bracketing-cell (min, max) of 2✕2✕2 on [C, L_buf, N_lon, N_lat_buf].
+
+  Without `include_longitude`, the bounds are those of the 2✕2 nodes of the cell
+  at one longitude.
+  """
+  if include_longitude:
+    lo, hi = cell_bounds_2d(f_buf)
+  else:
+    lo = jnp.minimum(f_buf[..., :-1], f_buf[..., 1:])
+    hi = jnp.maximum(f_buf[..., :-1], f_buf[..., 1:])
   lo = jnp.minimum(lo[:, :-1, :, :], lo[:, 1:, :, :])
   hi = jnp.maximum(hi[:, :-1, :, :], hi[:, 1:, :, :])
   return lo, hi

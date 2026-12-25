@@ -47,10 +47,10 @@ Zonal displacements are clamped to `_max_lon_shift` (kept) nodes, which the
 other methods don't do; this is at least the distance to which they clamp
 meridional displacements.
 
-Reverse-mode derivatives are those of the 'matmul' implementation, evaluated by
-it. For the thinned rows they are only approximate: they differ from the
-derivatives of the result by interpolation error. Forward-mode differentiation is
-not supported.
+Reverse-mode derivatives are those of the 'matmul' implementation, which for this
+purpose interpolates from the same thinned rows and clamps the longitudes like the
+kernel: up to rounding it computes the same function (`_matmul_arguments`).
+Forward-mode differentiation is not supported.
 """
 
 from __future__ import annotations
@@ -880,6 +880,13 @@ def _segments(
   return tuple(segments + mirrored)
 
 
+def _kept_lons(segments: Sequence[_Segment]) -> np.ndarray:
+  """Number of longitudes kept in the sources of each arrival row."""
+  return np.concatenate(
+      [np.full(s.stop - s.start, s.kept_lons) for s in segments]
+  )
+
+
 def _source_steps(x: jax.Array, layout: _KernelLayout) -> jax.Array:
   """Source rows `[..., extended row, lon]` in the order the kernel reads them."""
   n_rows, n_lon = x.shape[-2:]
@@ -899,6 +906,38 @@ def _source_steps(x: jax.Array, layout: _KernelLayout) -> jax.Array:
       y = jnp.concatenate([y[..., ::stride]] * stride, axis=-1)
     steps.append(y)
   return jnp.concatenate(steps, axis=-2)
+
+
+def _matmul_arguments(
+    grid: spherical_harmonic.Grid, lon: jax.Array, max_lat_shift: int
+) -> tuple[jax.Array, tuple[int, ...]]:
+  """Makes 'matmul' compute what the kernel does.
+
+  Args:
+    grid: the horizontal grid.
+    lon: query longitudes, [level, longitude, latitude].
+    max_lat_shift: limit of the displacement in latitude.
+
+  Returns:
+    The longitudes, clamped like in the kernel (with zero derivatives where they
+    are), and `lon_stride` of `semi_lagrangian_matmul.interpolate_3d_grid`.
+  """
+  lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift)
+  lon_shift = _max_lon_shift(lat_shift)
+  kept_lons = _kept_lons(_segments(grid, lat_shift, lon_shift))
+  stride = grid.longitude_nodes // kept_lons
+  first_lon = float(grid.nodal_axes[0][0])
+  spacing = 2 * np.pi / kept_lons
+  arrival = np.arange(grid.longitude_nodes)[:, np.newaxis] // stride
+  spacing, kept, arrival = (
+      np.asarray(x, lon.dtype) for x in (spacing, kept_lons, arrival)
+  )
+  cells = (lon - first_lon) / spacing - arrival
+  cells = cells - kept * jnp.round(cells / kept)
+  limit = jnp.clip(cells, -lon_shift, lon_shift)
+  clamped = lax.stop_gradient(first_lon + (arrival + limit) * spacing)
+  lon = jnp.where(jnp.abs(cells) > lon_shift, clamped, lon)
+  return lon, tuple(int(x) for x in stride)
 
 
 def _to_thinned_order(
@@ -964,11 +1003,8 @@ def _interpolate(
       _to_thinned_order(jnp.swapaxes(x, 1, 2), segments)
       for x in (lon, sin_lat, sigma)
   ]
-  kept_lons = np.concatenate(
-      [np.full(s.stop - s.start, s.kept_lons) for s in segments]
-  )
   horizontal = _horizontal_stencil(
-      grid, lon, sin_lat, order, lat_shift, lon_shift, kept_lons
+      grid, lon, sin_lat, order, lat_shift, lon_shift, _kept_lons(segments)
   )
   vertical = [_vertical_stencil(s, sigma, level_shift) for s in sources]
   lift = _Lift.create(num_levels, n_lon)
@@ -1074,7 +1110,9 @@ def interpolate_3d_grid(
   if limited_start >= num_channels:
     limiter_bound_reference = None
 
-  def fallback(fields, lon, sin_lat, sigma, nodes, reference):
+  def matmul(
+      fields, lon, sin_lat, sigma, nodes, reference, lon_stride=None
+  ):
     return semi_lagrangian_matmul.interpolate_3d_grid(
         fields,
         grid,
@@ -1090,14 +1128,19 @@ def interpolate_3d_grid(
         max_vertical_shift=max_vertical_shift,
         limited_channel_start=limited_channel_start,
         trilinear_channel_start=trilinear_channel_start,
+        lon_stride=lon_stride,
     )
+
+  def reference_function(fields, lon, *args):
+    lon, lon_stride = _matmul_arguments(grid, lon, max_lat_shift)
+    return matmul(fields, lon, *args, lon_stride=lon_stride)
 
   args = (fields_4d, lon, sin_lat, sigma, sigma_nodes, limiter_bound_reference)
   if (
       not _is_supported(grid, lon, fields_4d, sin_lat, sigma)
       or lon.shape[0] != fields_4d.shape[1]
   ):
-    return fallback(*args)
+    return matmul(*args)
 
   def function(fields, lon, sin_lat, sigma, nodes, reference):
     nodes = jnp.asarray(nodes, jnp.float32)
@@ -1134,7 +1177,7 @@ def interpolate_3d_grid(
     )
     return values, trilinear
 
-  return _with_matmul_gradient(function, fallback)(*args)
+  return _with_matmul_gradient(function, reference_function)(*args)
 
 
 def interpolate_3d_wind_and_sigma_dot(
@@ -1152,7 +1195,16 @@ def interpolate_3d_wind_and_sigma_dot(
 ) -> tuple[jax.Array, jax.Array]:
   """As the function of this name in `semi_lagrangian_matmul`."""
 
-  def fallback(wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries):
+  def matmul(
+      wind,
+      sigma_dot,
+      lon,
+      sin_lat,
+      sigma,
+      centers,
+      boundaries,
+      lon_stride=None,
+  ):
     return semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot(
         wind,
         sigma_dot,
@@ -1164,11 +1216,16 @@ def interpolate_3d_wind_and_sigma_dot(
         boundaries,
         max_lat_shift=max_lat_shift,
         max_vertical_shift=max_vertical_shift,
+        lon_stride=lon_stride,
     )
+
+  def reference_function(wind, sigma_dot, lon, *args):
+    lon, lon_stride = _matmul_arguments(grid, lon, max_lat_shift)
+    return matmul(wind, sigma_dot, lon, *args, lon_stride=lon_stride)
 
   args = (wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries)
   if not _is_supported(grid, lon, wind, sigma_dot, sin_lat, sigma):
-    return fallback(*args)
+    return matmul(*args)
 
   def function(wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries):
     sources = [
@@ -1195,4 +1252,4 @@ def interpolate_3d_wind_and_sigma_dot(
     )
     return wind_out, sigma_dot_out[0]
 
-  return _with_matmul_gradient(function, fallback)(*args)
+  return _with_matmul_gradient(function, reference_function)(*args)

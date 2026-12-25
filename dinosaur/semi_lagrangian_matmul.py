@@ -615,6 +615,46 @@ def _edge_pad_levels(x: jax.Array, axis: int, n_padded: int) -> jax.Array:
   return jnp.pad(x, pad_width, mode='edge')
 
 
+class _LongitudeStrides(NamedTuple):
+  """Spacing of the source longitudes of each arrival row.
+
+  Attributes:
+    distinct: the spacings that occur.
+    rows: [ny_loc, 1] spacing of every local arrival row.
+  """
+
+  distinct: tuple[int, ...]
+  rows: jax.Array
+
+  @classmethod
+  def create(
+      cls, lon_stride: tuple[int, ...] | None, j_global: jax.Array
+  ) -> _LongitudeStrides | None:
+    if lon_stride is None:
+      return None
+    rows = jnp.asarray(lon_stride, dtype=jnp.int32)[j_global, jnp.newaxis]
+    return cls(tuple(sorted(set(lon_stride))), rows)
+
+  def horizontal_stencil(self, *args, **kwargs):
+    """`lagrange_interpolation.horizontal_stencil` on the spaced longitudes."""
+    stencil = lagrange_interpolation.horizontal_stencil(
+        *args, lon_stride=self.rows, **kwargs
+    )
+    return stencil._replace(
+        lon_indices=tuple(idx * self.rows for idx in stencil.lon_indices),
+        lon_cell=stencil.lon_cell * self.rows,
+    )
+
+  def next_longitudes(self, x: jax.Array) -> jax.Array:
+    """Values of `x` [ny_loc, ..., n_lon] one spacing further along."""
+    rows = self.rows.reshape((-1,) + (1,) * (x.ndim - 1))
+    result = x
+    for stride in self.distinct:
+      shifted = jnp.roll(x, -stride, axis=-1)
+      result = jnp.where(rows == stride, shifted, result)
+    return result
+
+
 def _gather_longitude(
     f_loc: jax.Array, grid: spherical_harmonic.Grid, x_shards: int
 ) -> jax.Array:
@@ -1330,6 +1370,8 @@ class _Matmul3DSpec:
     limited_channel_start: first limited channel.
     trilinear_channel_start: first channel that also gets a trilinear output,
       or None.
+    lon_stride: per latitude row, the spacing of the longitudes its queries are
+      interpolated from, or None to use them all (see `interpolate_3d_grid`).
   """
 
   grid: spherical_harmonic.Grid
@@ -1340,6 +1382,7 @@ class _Matmul3DSpec:
   max_vertical_shift: int
   limited_channel_start: int = 0
   trilinear_channel_start: int | None = None
+  lon_stride: tuple[int, ...] | None = None
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -2101,6 +2144,7 @@ class _Matmul3DOperands:
   lat_arange: jax.Array
   lat_cells: lagrange_interpolation.CellWindow | None
   level_cells: tuple[jax.Array, jax.Array] | None
+  lon_strides: _LongitudeStrides | None
   dot_prec_rhs_binary: jax.lax.PrecisionLike
   dot_prec_f32: jax.lax.PrecisionLike
   dot_prec_tri: jax.lax.PrecisionLike
@@ -2678,7 +2722,12 @@ def _eval_level_block(
     )
 
   separate_trilinear = c_tri > 0 and plan.need_separate_trilinear
-  h_stencil = lagrange_interpolation.horizontal_stencil(
+  horizontal_stencil = (
+      lagrange_interpolation.horizontal_stencil
+      if ops.lon_strides is None
+      else ops.lon_strides.horizontal_stencil
+  )
+  h_stencil = horizontal_stencil(
       ops.grid,
       lon_s,
       sin_lat_s,
@@ -2909,7 +2958,9 @@ def _matmul_3d_channel_chunk(
         if ops.ref_buf is not None
         else f_lim
     )
-    lo_buf, hi_buf = lagrange_interpolation.cell_bounds_3d(f_for_bounds)
+    lo_buf, hi_buf = lagrange_interpolation.cell_bounds_3d(
+        f_for_bounds, include_longitude=ops.lon_strides is None
+    )
     # The bounds must reach the clip unrounded, or a constant field (or the
     # zero of a non-negative one) would not stay inside its own bounds. Both
     # matmuls that select them have an exact 0/1 right operand and keep the
@@ -2922,6 +2973,17 @@ def _matmul_3d_channel_chunk(
         plan.w_lat_cell_size,
         plan.is_tpu,
     )
+    if ops.lon_strides is not None:
+      # The next longitude depends on the arrival row.
+      k_lo = chunk.k_lim_raw // 2
+      b_next = ops.lon_strides.next_longitudes(b_lat)
+      b_lat = jnp.concatenate(
+          [
+              jnp.minimum(b_lat, b_next)[:, :, :k_lo],
+              jnp.maximum(b_lat, b_next)[:, :, k_lo:],
+          ],
+          axis=2,
+      )
 
   no_trilinear = (
       None
@@ -3235,6 +3297,7 @@ def _matmul_3d_local(
       lat_arange=jnp.arange(plan.w_lat_size, dtype=jnp.int32)[:, jnp.newaxis],
       lat_cells=lat_cells,
       level_cells=level_cells,
+      lon_strides=_LongitudeStrides.create(spec.lon_stride, j_global),
       dot_prec_rhs_binary=_resolve_rhs_binary_dot_precision(
           f_buf, m_lat_2d, plan.is_tpu
       ),
@@ -3271,8 +3334,12 @@ def interpolate_3d_grid(
     max_vertical_shift: int,
     limited_channel_start: int = 0,
     trilinear_channel_start: int | None = None,
+    lon_stride: tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
   """Grid-aligned 3-D MXU matmul interpolation (single-device and SPMD).
+
+  With `lon_stride`, the queries arriving at latitude row j are interpolated
+  from every `lon_stride[j]`-th longitude only.
 
   Returns `(values, trilinear)`; see `_matmul_3d_local`.
   """
@@ -3298,9 +3365,11 @@ def interpolate_3d_grid(
       max_vertical_shift=max_vertical_shift,
       limited_channel_start=limited_channel_start,
       trilinear_channel_start=trilinear_channel_start,
+      lon_stride=lon_stride,
   )
   if (
       _TPU_STREAMED
+      and lon_stride is None
       and mesh is None
       and lagrange_interpolation.targets_tpu(grid)
       and (limiter is None or limited_channel_start >= fields_4d.shape[0])
@@ -3455,6 +3524,7 @@ def _matmul_3d_wind_and_sigma_dot_local(
     lat_bounds: tuple[Array, Array],
     centers_bounds: tuple[Array, Array],
     boundaries_bounds: tuple[Array, Array],
+    lon_stride: tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
   """Fused linear 3-D interpolation of `wind` (centers) + `sigma_dot` (faces).
 
@@ -3491,6 +3561,13 @@ def _matmul_3d_wind_and_sigma_dot_local(
       w_lat_size,
       buf_lat_origin,
       dtype,
+  )
+
+  lon_strides = _LongitudeStrides.create(lon_stride, j_global)
+  horizontal_stencil = (
+      lagrange_interpolation.horizontal_stencil
+      if lon_strides is None
+      else lon_strides.horizontal_stencil
   )
 
   # [ny_loc, level, K_pad, n_lon], see `_project_lat_window`.
@@ -3598,7 +3675,7 @@ def _matmul_3d_wind_and_sigma_dot_local(
           for b in z_bounds_b
       ]
 
-    h_stencil = lagrange_interpolation.horizontal_stencil(
+    h_stencil = horizontal_stencil(
         grid,
         lon_s,
         sin_lat_s,
@@ -3750,8 +3827,12 @@ def interpolate_3d_wind_and_sigma_dot(
     *,
     max_lat_shift: int,
     max_vertical_shift: int,
+    lon_stride: tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-  """Fused grid-aligned MXU interpolation of `wind` and `sigma_dot`."""
+  """Fused grid-aligned MXU interpolation of `wind` and `sigma_dot`.
+
+  See `interpolate_3d_grid` for `lon_stride`.
+  """
   centers_jax = jnp.asarray(centers)
   boundaries_jax = jnp.asarray(boundaries)
   sd_4d = sigma_dot[jnp.newaxis, ...]
@@ -3771,7 +3852,7 @@ def interpolate_3d_wind_and_sigma_dot(
   if mesh is None:
     wind_ext = lagrange_interpolation.extend_with_pole_halo(wind, grid)
     sd_ext = lagrange_interpolation.extend_with_pole_halo(sd_4d, grid)
-    if _TPU_STREAMED and lagrange_interpolation.targets_tpu(grid):
+    if _TPU_STREAMED and lon_stride is None and lagrange_interpolation.targets_tpu(grid):
       wind_mid, sd_mid = semi_lagrangian_streamed.interpolate(
           [
               semi_lagrangian_streamed.Source(wind_ext, centers_jax, 'linear'),
@@ -3806,6 +3887,7 @@ def interpolate_3d_wind_and_sigma_dot(
         lat_bounds=lat_bounds,
         centers_bounds=centers_bounds,
         boundaries_bounds=boundaries_bounds,
+        lon_stride=lon_stride,
     )
 
   x_shards = mesh.shape['x']
@@ -3837,6 +3919,7 @@ def interpolate_3d_wind_and_sigma_dot(
         lat_bounds=bounds[0:2],
         centers_bounds=bounds[2:4],
         boundaries_bounds=bounds[4:6],
+        lon_stride=lon_stride,
     )
     return w_mid, sd_mid[jnp.newaxis, ...]
 
