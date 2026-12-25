@@ -137,3 +137,28 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 9-day baroclinic wave, TL127 L32, w2, pallas. **Not a fair swap at the default model top (0.1 hPa)**: SETTLS becomes NaN within the first day at 15, 20 and 30 min steps; RK2 is stable at 30. At 30 min it fails at step 32 with matmul and with pallas (cold departure points with 2 iterations: step 31), at 15 min at step 41. So it is the scheme and not the kernel; at TL31 on CPU with 'gather' the divergence grows exponentially too, and stops growing with the top at 10 hPa. The existing SETTLS test uses T21 on sigma levels.
 With the top at 10 hPa (where this wave hardly develops, so a weak test), SETTLS at 30 min is stable for 9 days and as accurate as RK2 at 30 min: day-9 ps rms against a 5-min SL run 1.77 / 1.72 hPa, against Eulerian 0.33 / 0.37; temperature 0.709 / 0.713 and 0.381 / 0.388 K; tracer 0.0658 / 0.0653 and 0.0126 / 0.0136.
 RK2 at 30 min, default top, day 9: ps rms 1.27 hPa against SL at 5 min, 0.78 against Eulerian; those two references differ by 1.1.
+
+## Query reordering (item 5) [M ord1, ord2]
+
+TL127 L32 w2 cubic; all variants bit-identical on CPU.
+
+| variant | transport fwd / grad | step fwd | step grad |
+|---|---|---|---|
+| base | 3.32 / 11.66 | 9.64 | 25.21 |
+| one: reorder and lift the queries in one transpose | 3.34 / 11.52 | **8.99** | 24.87 |
+| mm: reorder queries and results by an exact permutation matmul | 2.40 / 9.50 | 9.37 | - |
+| one-mm: queries as 'one', results as 'mm' | 2.44 / 9.38 | not measured (job limit) | - |
+| one-out: results in one transpose too | 3.39 / 10.46 | 9.62 | - |
+| mm-out | 3.32 / 10.54 | 9.95 | - |
+
+'one' is in claude/sl-pallas-clean only. The lone transport and the step rank the variants differently since XLA fuses and lays out the neighbours differently: judge by the step. Open: 'one-mm' in a step (a matmul spreads a NaN along its row of longitudes).
+(In ord1 the row 'V none' is really 'one': its name contains 'one'.)
+
+## Design note: longitude halo for x sharding (not implemented)
+
+Now: every x shard all-gathers sources and queries along x, interpolates all longitudes and keeps its part. Correct, but no speed-up along x, and it gathers N/x_shards longitudes from every shard.
+- Unthinned rows: a shard with n = N / x_shards longitudes needs `lon_shift + 3` halo columns per side (8 + 3 at w2), by two ppermutes on the ring of x shards. The kernel is periodic in the longitudes of a row; the extended row has n + 2h of them. Treat the extended row as if periodic: queries in the halo columns are dummies (copies of the edge query), so nothing real reads across the false seam. Needs `_Lift` for n + 2h longitudes, rounded up to a multiple of p, and `_lon_displacement` relative to the shard's first longitude (a traced offset).
+- Thinned rows: a row keeps every q-th longitude and the kernel sees q repeats. The halo would be q * (lon_shift + 3) original longitudes: near the poles that is the whole circle. So keep the all-gather for polar segments (TL127 w2: the thinned rows are a minority) and use the halo in the middle segment only. That means two kernel calls per shard, or y shards that are polar gather and others not (as `lax.switch` over segments does now).
+- Pole halo: rows beyond a pole are shifted by N/2 longitudes, i.e. come from the opposite x shard. Only the polar segments read them, which gather anyway.
+- Cost [C]: at TL127 with x2, n = 128 and halo 22 is 17% extra longitudes; at x4, 34%. TL255: 9% and 17%.
+- Order of preference on real meshes: y, then z, then x. x sharding also shares the transform's work, so meshes are chosen for the whole model.
