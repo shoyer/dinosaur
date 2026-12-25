@@ -87,3 +87,6 @@ Also time `method='gather'` once at TL63. I found no TPU timing for it in PR #15
 - GitHub API access to `neuralgcm/dinosaur` was denied, so I did not read issues #55 and #145 or the PR discussion. They may contain TPU gather timings.
 - Documentation quotes come from an automated page reader, so check them before citing.
 - The repo is unchanged. Scripts are `$SCRATCH`, `$SCRATCH` and `$SCRATCH`.
+
+## Update: SparseCore measured on a v6e [M]
+Details and tables: "SparseCore measured on v6e" in NOTES.md. TL127 L32, 4 channels: a whole transport through a duplicated table and SparseCore gathers takes 5.03 ms whatever the wind, against 2.12 ms for the windowed Pallas kernel at window 2 and 6.0-8.9 ms at window 6. The gather alone is 1.9-2.4 ms (24.3 ms on the TensorCore), so the kernel does the whole transport in the time of the gather. Scatter-add into HBM is refused in Pallas; XLA's own needs two undocumented flags and takes 13.6 ms. XLA already moves `jnp.take` to the SparseCore on v6e, so a label "TensorCore" on a default `jnp.take` timing is wrong there.

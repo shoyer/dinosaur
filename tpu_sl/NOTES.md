@@ -68,7 +68,7 @@ Labels: [M job] measured on the v5e, [X] XLA's compile-time cycle estimate (not 
   Polar shards cost more because each thinned segment refills its ring; z shards because 4 halo levels each side are interpolated and dropped.
 - **Communication [estimate, not measured]**: y4 at TL127 L32 receives 1.2 MiB per 5-channel transport [C AOT], 0.6 MiB per direction. v5e: 400 GB/s bidirectional per chip over 4 ports (Google's v5e page), so ~50 GB/s one way per link -> ~13 us plus latency, small against 1.19 ms. TL255: twice that. x sharding gives no speed-up of the interpolation.
 
-## SparseCore note (on paper, plus compile checks; nothing timed by us)
+## SparseCore note (on paper, plus compile checks; since MEASURED on v6e, see 'SparseCore measured on v6e' at the end, which supersedes the estimates here)
 v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neighbourhood, gathered by SparseCore instead of windowed loops.
 - **Row size [C, AOT for v6e:1x1 and tpu7x:1x1x1]**: an indexed gather from HBM needs rows that are a multiple of 128 floats (512 B); 32-float rows fail to compile ("slice size (32) to be aligned with source tiling (128)"), 128-float rows compile on both. So "4 longitudes x all channels, 16 lookups" (64-160 B) is out in the default layout.
 - **Rate**: JAX's documentation: 4.05 ms for 4.19M rows of 512 B, i.e. ~1 ns per row. It does not say which TPU, and its source was only 4096 rows (2 MiB), so a GB-size table may be slower.
@@ -134,8 +134,10 @@ v5e has none. Idea: a duplicated table in HBM, one contiguous row per cell neigh
 
 ## SETTLS accuracy (settls1-3) [M]
 
-9-day baroclinic wave, TL127 L32, w2, pallas. **Not a fair swap at the default model top (0.1 hPa)**: SETTLS becomes NaN within the first day at 15, 20 and 30 min steps; RK2 is stable at 30. At 30 min it fails at step 32 with matmul and with pallas (cold departure points with 2 iterations: step 31), at 15 min at step 41. So it is the scheme and not the kernel; at TL31 on CPU with 'gather' the divergence grows exponentially too, and stops growing with the top at 10 hPa. The existing SETTLS test uses T21 on sigma levels.
-With the top at 10 hPa (where this wave hardly develops, so a weak test), SETTLS at 30 min is stable for 9 days and as accurate as RK2 at 30 min: day-9 ps rms against a 5-min SL run 1.77 / 1.72 hPa, against Eulerian 0.33 / 0.37; temperature 0.709 / 0.713 and 0.381 / 0.388 K; tracer 0.0658 / 0.0653 and 0.0126 / 0.0136.
+**Superseded 25 Dec.** An earlier version of this section blamed a 0.1 hPa model top and called a 10 hPa top stable. The units were wrong (`p_top` is in hPa): the failing runs had a 10 hPa top, and the 'stable' ones an atmosphere about 11 hPa deep.
+Original finding, still valid: with a 10 hPa top SETTLS becomes NaN within the first day at 15, 20 and 30 min steps, with matmul and with pallas; RK2 is stable at 30.
+Causes, both fixed in neuralgcm/dinosaur#161: (1) on hybrid levels the implicit terms left out how the geopotential of the reference temperature depends on surface pressure; (2) SETTLS has no stability margin if the implicit terms are too weak, hence `implicit_factor=1.25`.
+After the fixes [M, T4, method 'gather', TL127 L32, 30 min, 9 days], ps rms against a 5-min SL run: SETTLS 0.38 hPa, RK2 0.69; T 0.14 / 0.27 K; tracer 0.0073 / 0.0114. Factor 1: 82 hPa; 1.5: 0.44; 2: 0.56. An isothermal 350 K reference is stable with a factor of 1 (0.27 hPa). 60 days of Held-Suarez over a mountain at TL63: climate as the Eulerian model.
 RK2 at 30 min, default top, day 9: ps rms 1.27 hPa against SL at 5 min, 0.78 against Eulerian; those two references differ by 1.1.
 
 ## Query reordering (item 5) [M ord1, ord2]
@@ -179,3 +181,41 @@ Queries in one transpose and results by the permutation matmul, TL127 L32 w2: va
 - Test time alone on a CPU with 4 cores: kernel file 794 -> 128-139 s, sharding file 890 -> 98-104 s. It is all compile time (a run takes 0.1 s), so what counts is the number of distinct kernels; `jax_disable_most_optimizations` saves only 10-30%. Skipped on Python 3.10: 3 s and 2 s.
 - 11 bugs planted in the kernel, the slabs, the halos and the adjoint were all caught by the smaller suite (O/pallas/mutate.py).
 - Chip: 21 passed, 1 skipped (a test of other platforms); step 8.98 ms (clean3). The committed tree 4cf40ce: clean4.
+
+## SparseCore measured on v6e (25 Dec, one chip, JAX 0.11.2, libtpu as on Colab; jobs v6-*; scripts in O/sc/)
+
+TL127 L32, float32, cubic, 'usual flow' of pallas/flow.py (jet 60 m/s, 30 min). Median of 9 blocked calls (7 for the steps), compile excluded; spread <2% unless said. All [M] except where marked.
+
+**Baseline, clean branch 4cf40ce** (v5e in brackets): transport 5 ch w2 2.48 ms forward, 9.29 forward+gradient [3.33, 11.5]; w6 7.61 / 17.1 [9.24, 20.9]; 4 ch w2 2.14 / 9.91, w6 6.03 / 17.3; 8 ch w2 4.37 / 17.4. matmul 4 ch w2 4.50 / 21.5. Step cubic w2 1 tracer 6.95 [8.98], with gradient 19.2 in one run whose forward read 7.26 [24.8]; Eulerian 3.17 [4.4], gradient 7.04 [10.24].
+**Kernel tests on v6e**: as committed 16 passed, 5 failed, 1 skipped. All 5 are test_values_and_gradients, and all fail while compiling the *reference* (jvp of method='gather'): XLA moves its gather to the SparseCore and dies ("RET_CHECK failure (platforms/xla/sparse_core/lowering_emitter.cc:5506) buffer_found Could not find buffer for index {} of %param = f32[2560,2]"). With only the reference evaluated on the host CPU (O/sc/tree, not committed): 21 passed, 1 skipped. The kernel is fine.
+
+**Table**: 128 floats (512 B) per cell = 2 levels x 4 latitudes x 4 longitudes x 4 channels (or 2x2x4x8): 32 (16) copies, 0.55 GB, 2 rows per point (4 for 8 ch). Half the table of the 64-copy layout above for the same lookups.
+
+| piece, 4 channels | ms |
+|---|---|
+| jnp.take(mode='clip'), 2.1M rows, forced onto the TensorCore (xla_tpu_offload_gather_to_sparsecore=False) | 24.3 |
+| same with default flags: XLA itself runs it on the SparseCore | 1.88 |
+| same, default mode='fill' (one more pass for NaNs) | 3.4-3.7 |
+| Pallas SparseCore gather as in the JAX docs, written back to HBM | 2.39-2.41 (random row order: the same) |
+| Pallas gather into subcore memory only | 1.37-1.40 |
+| Pallas gather + weighting in the subcores, 4 values per point out | 2.87 (8 windows of 16 points) |
+| building the table (concatenation in XLA) | 2.3 (two-step 3.3, one-hot convolution 5.1) |
+| cells and weights | 1.02 |
+
+| whole transport, any displacement | ms | kernel w2 | kernel w6 |
+|---|---|---|---|
+| Pallas SparseCore, 4 ch, jet 60 | 5.03 | 2.12 | 6.00 |
+| same, jet 180 (w2 clamps there) | 5.03 | 2.48 | 8.90 |
+| same, 8 ch, jet 60 | 8.15 | 4.35 | 12.1 |
+| jnp.take + weighting on the TensorCore, 4 ch | 12.7 (einsum 18.2) | | |
+| method='gather' (existing) | 34.7 | | |
+
+Values: gathers bit-identical to jnp.take; transports match the unwindowed method='gather' to 3.4e-5 on fields of 76 (rms 3.6e-6).
+
+**Reverse mode**
+- Pallas scatter-add into HBM does not compile: "'sc_tpu.enqueue_indirect_transfer' op Scatter with add is only supported into spmem or tile_spmem" (same AOT and on the chip). Into the core's shared memory (1024 rows) it works, 1.28 ms for 2.1M rows, values checked; with vector scatter-adds into a subcore's own memory 11.0 ms, checked. The table (1.08M rows) fits in neither.
+- XLA does have a SparseCore scatter-add into HBM, off by default because the order of additions is not deterministic. It needs BOTH xla_tpu_sc_scatter_offload_non_deterministic_reduction_order and xla_tpu_enable_offloading_scatter_to_sparsecore (found in libtpu's strings, undocumented): 13.6 ms against 21.6 ms by default for 2.1M rows into the table; differences 5e-7.
+- Overwriting scatter in Pallas: 1.90 ms.
+- Forward+gradient of the jnp.take transport: 73.2 ms with those flags, 88.7 without; kernel 9.91 at w2, 17.3 at w6. method='gather': 877. Gradients agree with method='gather' (field: 3e-3 of 96), except d/d sin_lat, max difference 2.1e3 of 3.1e4, rms 8: probably my plain arcsin next to the poles, not looked into.
+
+**Conclusion**: not worth it at w2 (2.4x slower forward, no usable gradient). It wins only over windows of about 5 and more [interpolated between w2 and w6], forward only. Best case if the table were written at HBM speed (0.35 ms) and everything else stayed: ~4 ms [estimate], still behind w2. Not tried: a Pallas kernel for the table, 7x, bf16.
