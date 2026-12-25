@@ -132,6 +132,11 @@ _TPU_LON_PRECISION: jax.lax.PrecisionLike = None
 # one-hot products over every latitude row and level.
 _TPU_WINDOW_LOOKUP = False
 
+# Whether the level scans on TPU carry the vertical window along (`_ring_window`),
+# reading only the levels that enter it, instead of slicing the whole window
+# out of the projected field for every block of query levels.
+_TPU_RING_WINDOW = False
+
 # TPU (8, 128) tiling of 32-bit arrays: the minor axis is padded to a multiple
 # of 128 lanes and the second-minor axis to a multiple of 8 sublanes. Buffer
 # footprint estimates and the K axis of the one-hot products use these.
@@ -235,6 +240,33 @@ def _lat_window_starts(
   else:
     win_start = jnp.clip(first_row, 0, n_source - size)
   return win_start, _buffer_window_start(win_start, buf_origin, n_buffer, size)
+
+
+def _ring_window(x: jax.Array, start: jax.Array, size: int) -> jax.Array:
+  """Levels `start ... start + size - 1` of `x`, level `l` in slot `l % size`.
+
+  `x` is [ny_loc, level, ...]. Moving the window down the column then replaces
+  the levels that leave it by those that enter (`_advance_ring_window`) and
+  leaves the others in place.
+  """
+  window = lax.dynamic_slice_in_dim(x, start, size, axis=1)
+  return jnp.roll(window, start % size, axis=1)
+
+
+def _advance_ring_window(
+    ring: jax.Array, x: jax.Array, start: jax.Array, num_new: int
+) -> jax.Array:
+  """Moves a `_ring_window` to `start`, at most `num_new` levels further."""
+  size = ring.shape[1]
+  for n in range(min(num_new, size)):
+    level = start + size - 1 - n
+    ring = lax.dynamic_update_slice_in_dim(
+        ring,
+        lax.dynamic_slice_in_dim(x, level, 1, axis=1),
+        level % size,
+        axis=1,
+    )
+  return ring
 
 
 def _z_window_starts(
@@ -2276,6 +2308,7 @@ def _scan_level_blocks(
     sigma_q_t: jax.Array,
     z_bounds: Sequence[jax.Array],
     b_len: int,
+    init=None,
 ):
   """Scans `block_fn` over the query levels in blocks of `b_len` levels.
 
@@ -2292,6 +2325,8 @@ def _scan_level_blocks(
     sigma_q_t: query σ, same layout.
     z_bounds: [l] σ clamp bounds, one array per stencil.
     b_len: levels per block.
+    init: optional initial carry. If given, `block_fn` is a scan body,
+      mapping `(carry, inputs)` to `(carry, result)`.
 
   Returns:
     The block results stacked over the query levels: a pytree whose leaves
@@ -2307,10 +2342,11 @@ def _scan_level_blocks(
   # will probably need `jax.checkpoint` around `block_fn` (recomputing a
   # block's stencils in the backward pass) to keep it within device memory.
   num_levels, ny_loc, nx_loc = lon_q_t.shape
+  body = block_fn if init is not None else lambda _, inp: (None, block_fn(inp))
   if b_len == 1:
     _, scan_res = lax.scan(
-        lambda _, inp: (None, block_fn(inp)),
-        None,
+        body,
+        init,
         (k_arr, lon_q_t, sin_lat_q_t, sigma_q_t, *z_bounds),
     )
     return scan_res
@@ -2338,8 +2374,8 @@ def _scan_level_blocks(
     sigma_in = sigma_q_t.reshape(n_blocks, b_len, ny_loc, nx_loc)
     z_bounds_in = [b.reshape(n_blocks, b_len) for b in z_bounds]
   _, scan_res = lax.scan(
-      lambda _, inp: (None, block_fn(inp)),
-      None,
+      body,
+      init,
       (k_in, lon_in, sin_lat_in, sigma_in, *z_bounds_in),
   )
   return jax.tree_util.tree_map(
@@ -2575,6 +2611,7 @@ def _eval_level_block(
     b_lat: jax.Array | None,
     f_mean: jax.Array | None = None,
     lon_precision: jax.lax.PrecisionLike = None,
+    ring: tuple[jax.Array, jax.Array | None] | None = None,
 ):
   """Interpolates one block of query levels of a channel chunk.
 
@@ -2597,6 +2634,8 @@ def _eval_level_block(
     f_mean: [ny_loc, l_buf, k_pad, 1] zonal means that were removed from
       `f_lat` (`_lon_product_inputs`), or None.
     lon_precision: precision of the longitude product.
+    ring: optional `_ring_window`s of `f_lat` and `f_mean` at this block's
+      vertical window, used in their place.
 
   Returns:
     `(values, trilinear)`. `values` is [c_cur, ny_loc, nx_loc] for
@@ -2679,25 +2718,38 @@ def _eval_level_block(
       (idx[:, jnp.newaxis, :] == ops.m_arange).astype(dtype) for idx in lon_idx
   )
   w_lon_mat = sum(w[:, jnp.newaxis, :] * oh for w, oh in zip(lon_w, oh_lon))
-  w_z_mat = _weighted_window_one_hot(
-      lvl_idx, lvl_w, block.z_blk_arange, dtype, win_z_start
-  )
+  if ring is not None:
+    w_z_mat = _weighted_window_one_hot(
+        tuple(
+            (idx - ops.buf_z_origin) % block.w_z_blk_size for idx in lvl_idx
+        ),
+        lvl_w,
+        block.z_blk_arange,
+        dtype,
+    )
+  else:
+    w_z_mat = _weighted_window_one_hot(
+        lvl_idx, lvl_w, block.z_blk_arange, dtype, win_z_start
+    )
   w_lat_mat = _weighted_window_one_hot(
       lat_idx, lat_w, ops.lat_arange, dtype, ops.win_lat_start
   )
 
   # Slice the block vertical window once from `f_lat` across all `b_len`
   # query levels so overlapping vertical levels are reused in VMEM.
-  f_win = lax.dynamic_slice_in_dim(
-      f_lat, buf_z_start, block.w_z_blk_size, axis=1
-  )
-  mean_win = (
-      None
-      if f_mean is None
-      else lax.dynamic_slice_in_dim(
-          f_mean, buf_z_start, block.w_z_blk_size, axis=1
-      )
-  )
+  if ring is not None:
+    f_win, mean_win = ring
+  else:
+    f_win = lax.dynamic_slice_in_dim(
+        f_lat, buf_z_start, block.w_z_blk_size, axis=1
+    )
+    mean_win = (
+        None
+        if f_mean is None
+        else lax.dynamic_slice_in_dim(
+            f_mean, buf_z_start, block.w_z_blk_size, axis=1
+        )
+    )
 
   def _add_mean(x: jax.Array) -> jax.Array:
     return x if mean_win is None else x + mean_win
@@ -2898,23 +2950,56 @@ def _matmul_3d_channel_chunk(
 
   b_len = plan.block_levels
   block = _level_block(plan, chunk, b_len)
+  eval_block = functools.partial(
+      _eval_level_block,
+      ops=ops,
+      chunk=chunk,
+      block=block,
+      f_lat=f_lat,
+      b_lat=b_lat,
+      f_mean=f_mean,
+      lon_precision=lon_precision,
+  )
+  init = None
+  block_fn = eval_block
+  # The limiter and the separate trilinear output address the window by its
+  # start level.
+  if _TPU_RING_WINDOW and plan.is_tpu and chunk.c_lim == 0 and (
+      chunk.c_tri == 0 or not plan.need_separate_trilinear
+  ):
+
+    def buf_start(k0):
+      return _z_window_starts(
+          jnp.minimum(ops.k_offset + k0, plan.l_src - 1) + plan.z_start_offset,
+          plan.l_src,
+          block.w_z_blk_size,
+          ops.buf_z_origin,
+          plan.l_buf,
+      )[1]
+
+    init = jax.tree_util.tree_map(
+        lambda x: _ring_window(x, buf_start(0), block.w_z_blk_size),
+        (f_lat, f_mean),
+    )
+
+    def block_fn(ring, inputs):
+      k0 = inputs[0] if b_len == 1 else inputs[0][0]
+      ring = jax.tree_util.tree_map(
+          lambda r, x: _advance_ring_window(r, x, buf_start(k0), b_len),
+          ring,
+          (f_lat, f_mean),
+      )
+      return ring, eval_block(inputs, ring=ring)
+
   scan_res = _scan_level_blocks(
-      functools.partial(
-          _eval_level_block,
-          ops=ops,
-          chunk=chunk,
-          block=block,
-          f_lat=f_lat,
-          b_lat=b_lat,
-          f_mean=f_mean,
-          lon_precision=lon_precision,
-      ),
+      block_fn,
       ops.k_arr,
       ops.lon_q_t,
       ops.sin_lat_q_t,
       ops.sigma_q_t,
       (ops.sig_lo_arr, ops.sig_hi_arr),
       b_len,
+      init,
   )
   # [l_q_loc, c, ny_loc, nx_loc] -> [c, l_q_loc, nx_loc, ny_loc].
   out_all, out_lin_all = jax.tree_util.tree_map(
@@ -3391,10 +3476,6 @@ def _matmul_3d_wind_and_sigma_dot_local(
   wind_lat, wind_mean, lon_precision = _lon_product_inputs(wind_lat, is_tpu)
   sd_lat, sd_mean, _ = _lon_product_inputs(sd_lat, is_tpu)
 
-  def _add_mean(x, mean, start):
-    if mean is None:
-      return x
-    return x + lax.dynamic_slice_in_dim(mean, start, x.shape[1], axis=1)
 
   lon_q_t = jnp.swapaxes(lon_q, 1, 2)
   sin_lat_q_t = jnp.swapaxes(sin_lat_q, 1, 2)
@@ -3451,7 +3532,20 @@ def _matmul_3d_wind_and_sigma_dot_local(
   k_wind_flat = w_z_c_blk * k_w_pad
   nx_blk = b_len * nx_loc
 
-  def _scan_block(inputs):
+  # The wind and sigma_dot rows with their zonal means, and window sizes.
+  sources = ((wind_lat, wind_mean), (sd_lat, sd_mean))
+  w_z_blks = (w_z_c_blk, w_z_b_blk)
+  use_ring = _TPU_RING_WINDOW and is_tpu and l_q_loc > 1
+
+  def _window_starts(k0):
+    # Neither buffer is z-sharded, so both hold their whole column.
+    first = jnp.minimum(k0, l_src_c - 1) - eff_z_shift
+    return tuple(
+        _z_window_starts(first, n_src, w_z)[0]
+        for n_src, w_z in zip((l_src_c, l_src_b), w_z_blks)
+    )
+
+  def _scan_block(inputs, windows=None):
     k_b, lon_b, sin_lat_b, sigma_b, *z_bounds_b = inputs
     if b_len == 1:
       k0_s = k_b
@@ -3497,31 +3591,36 @@ def _matmul_3d_wind_and_sigma_dot_local(
         level_window=_level_window(b_cells, k0_s),
     )
 
-    k_glob_c = jnp.minimum(k0_s, l_src_c - 1)
-    # Neither buffer is z-sharded, so both hold their whole column.
-    win_z_c_start, _ = _z_window_starts(
-        k_glob_c - eff_z_shift, l_src_c, w_z_c_blk
-    )
-    win_z_b_start, _ = _z_window_starts(
-        k_glob_c - eff_z_shift, l_src_b, w_z_b_blk
-    )
+    win_z_starts = _window_starts(k0_s)
+    if windows is None:
+      windows = [
+          jax.tree_util.tree_map(
+              lambda x: lax.dynamic_slice_in_dim(x, start, w_z, axis=1), source  # pylint: disable=cell-var-from-loop
+          )
+          for source, start, w_z in zip(sources, win_z_starts, w_z_blks)
+      ]
+    else:
+      # Levels are at slot `level % size` of a ring window.
+      lvl_c_idx = tuple(idx % w_z_c_blk for idx in lvl_c_idx)
+      lvl_b_idx = tuple(idx % w_z_b_blk for idx in lvl_b_idx)
+      win_z_starts = (None, None)
+    (wind_win, wind_mean_win), (sd_win, sd_mean_win) = windows
+
+    def _add_mean(x, mean):
+      return x if mean is None else x + mean
 
     w_lon_mat = _weighted_window_one_hot(lon_idx, lon_w, m_arange, dtype)
     w_lat_mat = _weighted_window_one_hot(
         lat_idx, lat_w, lat_arange, dtype, win_lat_start
     )
     w_z_c_mat = _weighted_window_one_hot(
-        lvl_c_idx, lvl_c_w, z_c_arange, dtype, win_z_c_start
+        lvl_c_idx, lvl_c_w, z_c_arange, dtype, win_z_starts[0]
     )
     w_z_b_mat = _weighted_window_one_hot(
-        lvl_b_idx, lvl_b_w, z_b_arange, dtype, win_z_b_start
+        lvl_b_idx, lvl_b_w, z_b_arange, dtype, win_z_starts[1]
     )
 
-    wind_win = lax.dynamic_slice_in_dim(
-        wind_lat, win_z_c_start, w_z_c_blk, axis=1
-    )
     wind_patch = wind_win.reshape(ny_loc, k_wind_flat, n_lon)
-    sd_win = lax.dynamic_slice_in_dim(sd_lat, win_z_b_start, w_z_b_blk, axis=1)
     sd_patch = sd_win.reshape(ny_loc, w_z_b_blk * k_sd_pad, n_lon)
 
     both_patch = jnp.concatenate([wind_patch, sd_patch], axis=1)
@@ -3533,8 +3632,7 @@ def _matmul_3d_wind_and_sigma_dot_local(
             gathered[:, :k_wind_flat, :].reshape(
                 ny_loc, w_z_c_blk, k_w_pad, nx_blk
             ),
-            wind_mean,
-            win_z_c_start,
+            wind_mean_win,
         )
         * w_z_c_mat[:, :, jnp.newaxis, :]
     ).sum(axis=1)
@@ -3547,8 +3645,7 @@ def _matmul_3d_wind_and_sigma_dot_local(
             gathered[:, k_wind_flat:, :].reshape(
                 ny_loc, w_z_b_blk, k_sd_pad, nx_blk
             ),
-            sd_mean,
-            win_z_b_start,
+            sd_mean_win,
         )
         * w_z_b_mat[:, :, jnp.newaxis, :]
     ).sum(axis=1)
@@ -3572,8 +3669,37 @@ def _matmul_3d_wind_and_sigma_dot_local(
     )
     out_4d = jnp.swapaxes(out_0, 1, 2)[:, jnp.newaxis, :, :]
   else:
+    init = None
+    block_fn = _scan_block
+    if use_ring:
+      init = [
+          jax.tree_util.tree_map(
+              lambda x: _ring_window(x, start, w_z), source  # pylint: disable=cell-var-from-loop
+          )
+          for source, start, w_z in zip(sources, _window_starts(0), w_z_blks)
+      ]
+
+      def block_fn(rings, inputs):
+        k0 = inputs[0] if b_len == 1 else inputs[0][0]
+        rings = [
+            jax.tree_util.tree_map(
+                lambda r, x: _advance_ring_window(r, x, start, b_len),  # pylint: disable=cell-var-from-loop
+                ring,
+                source,
+            )
+            for ring, source, start in zip(rings, sources, _window_starts(k0))
+        ]
+        return rings, _scan_block(inputs, rings)
+
     out_4d = _scan_level_blocks(
-        _scan_block, k_arr, lon_q_t, sin_lat_q_t, sigma_q_t, z_bounds, b_len
+        block_fn,
+        k_arr,
+        lon_q_t,
+        sin_lat_q_t,
+        sigma_q_t,
+        z_bounds,
+        b_len,
+        init,
     ).transpose(1, 0, 3, 2)
   return out_4d[:3], out_4d[3]
 
