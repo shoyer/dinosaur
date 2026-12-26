@@ -319,25 +319,27 @@ RK2 is the corrected scheme of PR 161 (`d9e648f`). Without it, RK2 at 30 min has
 
 ## Model parallelism, T126 on 384 x 192, 32 levels, `tensorfloat32`
 
-Compiled ahead of time for 4 x v5e; not measured on chips yet. `est` is the compiler's estimate of one step without the Pallas kernels and without waiting for communication. On one chip it is far above the measured time (SIL3: 10.4 against 6.0 ms), so only compare estimates. MiB: output of all collectives per step and chip.
+Compiled ahead of time for 4 x v5e; not measured on chips yet. `est` is the compiler's estimate of one step without the Pallas kernels and without waiting for communication. On one chip it is far above the measured time (SIL3: 10.4 against 6.0 ms), so only compare estimates. MiB: output of all collectives per step and chip (a gather that XLA spreads over several fusions, all with the same `chain_id`, counts once; loops count by their trips: `scripts/traffic.py`).
 
 | scheme, step | mesh | variant | est, ms | MiB |
 |---|---|---|---|---|
 | RK2, 30 min | 1 chip | | 13.1 | 0 |
 | | y4 | ring transforms (main) | 4.45 | 102 |
-| | y4 | transposed transforms | 4.01 | 129 |
-| | z4 | latitude layout | 3.64 | 260 |
-| | z4 | latitude layout, fewer gathers | 3.73 | 182 |
-| | x4 | latitude layout, transposed transforms | 5.85 | 225 |
-| | z2 x2 | PR 163 as it is | 16.37 | 1044 |
-| | z2 x2 | latitude layout | 6.26 | 352 |
-| | z2 x2 | latitude layout, transposed transforms | 7.13 | 359 |
+| | y4 | transposed transforms | 4.01 | 115 |
+| | y8 | ring transforms (main) | 5.61 | 118 |
+| | y8 | transposed transforms | 2.30 | 63 |
+| | z4 | latitude layout | 3.64 | 147 |
+| | z4 | latitude layout, fewer gathers | 3.73 | 133 |
+| | x4 | latitude layout, transposed transforms | 5.85 | 202 |
+| | z2 x2 | PR 163 as it is | 16.37 | 217 |
+| | z2 x2 | latitude layout | 6.26 | 251 |
+| | z2 x2 | latitude layout, transposed transforms | 7.13 | 315 |
 | SIL3, 6 min | 1 chip | | 10.4 | 0 |
 | | y4 | ring transforms (main) | 6.31 | 219 |
-| | y4 | transposed transforms | 4.70 | 269 |
-| | z2 x2 | ring transforms (main) | 3.32 | 259 |
+| | y4 | transposed transforms | 4.70 | 238 |
+| | z2 x2 | ring transforms (main) | 3.32 | 131 |
 
 - **Latitude layout**: `all_to_all` moves fields and departure points from blocks in z and x to bands of latitude over all chips; the kernel then sees whole longitudes and levels and exchanges only latitude halos. The values are moved back afterwards. Same answers as one device on fake CPU devices, gradients too.
-- **PR 163 with split levels** interpolates the vertical velocity at the midpoint with 'matmul': its 33 levels are not divisible among chips, so everything is gathered. This is most of the 16.37 ms.
-- **Implicit solve with split levels**: XLA gathers temperature and divergence again for every product; gathering them once first saves 36 of 76 MiB.
+- **PR 163 with split levels** interpolates the vertical velocity at the midpoint with 'matmul': its 33 levels are not divisible among chips, so everything is gathered. This is most of the 16.37 ms. The latitude layout does not move less data than PR 163, it computes less.
+- **Implicit solve with split levels**: gathering temperature and divergence once before the products, and sending the last boundary of the vertical velocity on its own, saves 15 of 147 MiB on z4.
 - The devices of the two meshes must have the same order in JAX, so the latitude layout as prototyped needs a mesh with axes ('y', 'z', 'x').
