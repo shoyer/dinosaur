@@ -1024,6 +1024,28 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
     dt = self._nondim_minutes(equation.physics_specs, 30)
     assert_log_surface_pressure_transport_ignores_mean(equation, state, dt)
 
+  def test_transport_does_not_accumulate_transform_errors(self):
+    """Errors of `to_modal` only affect the changes, not the whole state."""
+    equation, _, state = self._setup(
+        spherical_harmonic.Grid.T21(), perturbation=True
+    )
+    state.tracers = {'q': state.temperature_variation.at[..., 0, 0].add(1.0)}
+    state = equation.coords.horizontal.clip_wavenumbers(state)
+    at_rest = jax.tree_util.tree_map(
+        jnp.zeros_like, equation.nodal_velocities(state)
+    )
+    departure = equation.departure_points(at_rest, 1.0)
+    to_modal = spherical_harmonic.Grid.to_modal
+    with mock.patch.object(
+        spherical_harmonic.Grid,
+        'to_modal',
+        lambda grid, x: jax.tree_util.tree_map(
+            lambda y: 1.1 * y, to_modal(grid, x)
+        ),
+    ):
+      actual = equation.semi_lagrangian_transport(state, departure)
+    assert_states_close(state, actual, rtol=0, atol=3e-4)
+
   def test_baroclinic_wave_consistency_with_eulerian(self):
     """SL at dt=30min tracks the Eulerian core at dt=10min."""
     equation, eulerian, state0 = self._setup(
