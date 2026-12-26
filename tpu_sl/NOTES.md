@@ -293,5 +293,5 @@ Final before/after with that search (job i10, TL127 step, one member): monotone_
 - **RK2**: the predictor took the explicit forcing from the departure point only. Averaging over both ends cuts the time-stepping error 6 times (TL63, 12 h, dt 15/30/60: .887/2.157/4.37 to .142/.327/.750 m/s; SETTLS .147/.363/1.248). Branch `claude/sl-rk2-predictor`.
 - **Transposed transforms**: `FastSphericalHarmonics(transpose_levels=True)`, branch `claude/transposed-transforms`. 8 x v5e, y split, compiler estimate without kernels or communication waits: TL126 SETTLS 2.96 to 1.01 ms, TL254 10.65 to 6.35. Not efficient if both x and y are split.
 - **0.7 degrees on a T4 (13 GB host)**: compile only with `basis_as_jax_arrays=True`. Per step fwd/grad: Eulerian Q254 522/1122 ms, SETTLS TL254 linear 111/578, cubic 162/out of memory.
-- **Vertical finite elements, layer-wise remap, quasi-cubic, reduced grids**: no gain that pays at 32 levels. Layer-wise prototype: branch `claude/sl-layerwise`.
+- **Vertical finite elements, layer-wise remap, quasi-cubic, reduced grids**: no gain that pays at 32 levels. Prototype and benchmark scripts are in `schemes/`; they run on PRs 161 and 163 merged.
 - **Mass**: SL gains 3 to 6 % of mass per year in Held-Suarez runs without a fixer.
