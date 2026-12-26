@@ -15,6 +15,7 @@
 """Tests for spherical_harmonic."""
 
 import functools
+import math
 from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -753,6 +754,47 @@ class GridTest(parameterized.TestCase):
     )
     self.assertEqual(padded_nodal.nodal_shape, (96, 48))
     self.assertEqual(padded_nodal.modal_shape, (64, 32))
+
+  @parameterized.product(
+      mesh_shape=[(1, 1, 4), (2, 2, 1), (4, 1, 2)],
+      fourier_method=['matmul', 'fft'],
+      levels=[None, 1, 6, 8],
+  )
+  def testTransposeLevels(self, mesh_shape, fourier_method, levels):
+    size = math.prod(mesh_shape)
+    if len(jax.devices()) < size:
+      self.skipTest(f'needs {size} devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:size]).reshape(mesh_shape), ['z', 'x', 'y']
+    )
+    harmonics = functools.partial(
+        spherical_harmonic.FastSphericalHarmonics,
+        base_shape_multiple=1,
+        fourier_method=fourier_method,
+        stacked_fourier_transforms=False,
+    )
+    reference = spherical_harmonic.Grid.T21(spherical_harmonics_impl=harmonics)
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=functools.partial(
+            harmonics, transpose_levels=True
+        ),
+        spmd_mesh=mesh,
+    )
+    shape = () if levels is None else (levels,)
+    rng = np.random.default_rng(0)
+    nodal = jnp.asarray(rng.normal(size=shape + grid.nodal_shape), jnp.float32)
+    m, l = reference.modal_shape
+
+    actual = jax.jit(grid.to_modal)(nodal)
+    expected = reference.to_modal(nodal)
+    np.testing.assert_allclose(actual[..., :m, :l], expected, atol=1e-5)
+    np.testing.assert_allclose(
+        jax.jit(grid.to_nodal)(actual), reference.to_nodal(expected), atol=2e-5
+    )
+
+    cotangent = jax.grad(lambda x: (grid.to_modal(x) ** 2).sum())(nodal)
+    expected = jax.grad(lambda x: (reference.to_modal(x) ** 2).sum())(nodal)
+    np.testing.assert_allclose(cotangent, expected, atol=1e-5)
 
   @parameterized.product(
       grid_ctor=[
