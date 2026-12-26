@@ -663,7 +663,9 @@ class FastSphericalHarmonics(SphericalHarmonics):
   transform so that every device holds some of the levels at all longitudes and
   latitudes, like the transpositions of ECMWF's IFS. The transform then needs no
   communication, where otherwise partial sums travel around the 'x' and 'y'
-  shards. Fields should have several levels per device.
+  shards. Fields should have several levels per device. This is efficient if at
+  most one of the 'x' and 'y' axes is sharded; if both are, XLA replicates the
+  fields to change their sharding.
   """
 
   spmd_mesh: jax.sharding.Mesh | None = None

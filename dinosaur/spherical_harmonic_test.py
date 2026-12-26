@@ -756,7 +756,7 @@ class GridTest(parameterized.TestCase):
     self.assertEqual(padded_nodal.modal_shape, (64, 32))
 
   @parameterized.product(
-      mesh_shape=[(1, 1, 4), (2, 2, 1), (4, 1, 2)],
+      mesh_shape=[(1, 1, 4), (2, 2, 1), (4, 1, 2), (2, 2, 2)],
       fourier_method=['matmul', 'fft'],
       levels=[None, 1, 6, 8],
   )
@@ -795,6 +795,13 @@ class GridTest(parameterized.TestCase):
     cotangent = jax.grad(lambda x: (grid.to_modal(x) ** 2).sum())(nodal)
     expected = jax.grad(lambda x: (reference.to_modal(x) ** 2).sum())(nodal)
     np.testing.assert_allclose(cotangent, expected, atol=1e-5)
+
+    ensemble = jnp.stack([nodal, 2 * nodal, -nodal])
+    np.testing.assert_allclose(
+        jax.jit(jax.vmap(grid.to_modal))(ensemble)[..., :m, :l],
+        jax.vmap(reference.to_modal)(ensemble),
+        atol=2e-5,
+    )
 
   @parameterized.product(
       grid_ctor=[
