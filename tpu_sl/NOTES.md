@@ -314,3 +314,30 @@ RK2 is the corrected scheme of PR 161 (`d9e648f`). Without it, RK2 at 30 min has
 - **Drift with `tensorfloat32`** (Held-Suarez, T126, 120 days, no fixer; moisture and mass % per year, global mean T error in the upper levels against SIL3): SIL3 0.00/0.00; RK2 default precision +1.2/+3.7, -0.1 to -0.3 K; RK2 `tensorfloat32` -19/+3.1, +1.1 K. Transforming only the changes by transport (PR 161): +0.5/+3.3, -0.1 K, 2% more time (26.0 ms), 9% more gradient memory, same 24 h accuracy. Moisture stored on the grid (`nodal_tracers`) instead: +0.5/+3.4, but still +1.0 K. Rates from 100 days are uncertain by about 1% per year.
 - **Vertical limits from raw ERA5, 6 h** (date a): 2 levels clamps 2e-5 of points, errors within 0.3%; 1 level 2e-4, T 3% and ps 4% worse.
 - **ERA5 notebooks** (PR 161): surface pressure adjusted to the orography of the model; at T42 mean |dps/dt| over 6 h falls from about 90 to 12 hPa / 3 h.
+- **64 levels**, ms per 30 min simulated on v5e, forward / with gradient: SIL3 75.6 / 211.8, RK2 with vertical limit 2 64.9 / 200.9, 5 63.5 / 194.7, 13 99.5 / 331.5.
+- **Slow compilation of gradients**: the kernels unrolled their loop over registers (8 levels x 128 longitudes), so their code grew with the number of levels. With `lax.fori_loop` instead (PR 163), RK2 at 32 levels compiles in 22 s forward and 61 s with gradient (before 54 and 173), at 64 levels 22 and 43 s (67 and 207). Time per 30 min: 32 levels 26.0 / 72.7 ms (25.3 / 71.4), 64 levels 65.2 / 198.2 (63.5 / 194.7). Unrolling only the longitudes: 28 and 83 s, 25.45 / 71.7 ms.
+
+## Model parallelism, T126 on 384 x 192, 32 levels, `tensorfloat32`
+
+Compiled ahead of time for 4 x v5e; not measured on chips yet. `est` is the compiler's estimate of one step without the Pallas kernels and without waiting for communication. On one chip it is far above the measured time (SIL3: 10.4 against 6.0 ms), so only compare estimates. MiB: output of all collectives per step and chip.
+
+| scheme, step | mesh | variant | est, ms | MiB |
+|---|---|---|---|---|
+| RK2, 30 min | 1 chip | | 13.1 | 0 |
+| | y4 | ring transforms (main) | 4.45 | 102 |
+| | y4 | transposed transforms | 4.01 | 129 |
+| | z4 | latitude layout | 3.64 | 260 |
+| | z4 | latitude layout, fewer gathers | 3.73 | 182 |
+| | x4 | latitude layout, transposed transforms | 5.85 | 225 |
+| | z2 x2 | PR 163 as it is | 16.37 | 1044 |
+| | z2 x2 | latitude layout | 6.26 | 352 |
+| | z2 x2 | latitude layout, transposed transforms | 7.13 | 359 |
+| SIL3, 6 min | 1 chip | | 10.4 | 0 |
+| | y4 | ring transforms (main) | 6.31 | 219 |
+| | y4 | transposed transforms | 4.70 | 269 |
+| | z2 x2 | ring transforms (main) | 3.32 | 259 |
+
+- **Latitude layout**: `all_to_all` moves fields and departure points from blocks in z and x to bands of latitude over all chips; the kernel then sees whole longitudes and levels and exchanges only latitude halos. The values are moved back afterwards. Same answers as one device on fake CPU devices, gradients too.
+- **PR 163 with split levels** interpolates the vertical velocity at the midpoint with 'matmul': its 33 levels are not divisible among chips, so everything is gathered. This is most of the 16.37 ms.
+- **Implicit solve with split levels**: XLA gathers temperature and divergence again for every product; gathering them once first saves 36 of 76 MiB.
+- The devices of the two meshes must have the same order in JAX, so the latitude layout as prototyped needs a mesh with axes ('y', 'z', 'x').
