@@ -285,3 +285,13 @@ Final before/after with that search (job i10, TL127 step, one member): monotone_
 
 - `linear + d / (1 + (d / gap)^p)^(1/p)`, with d = cubic - linear and gap the distance from the linear value to the bound, never leaves the bounds and is smooth in d. With p = 8, 500 steps of a Gaussian have 2.5% more error than with the hard limiter; p = 2 has 37% more.
 - Learning winds through limited rollouts from 64 random initial fields: after 10 steps all variants recover the winds (63-64 of 64), after 60 steps 24-26 of 64, whatever the limiter. No benefit over the hard limiter there.
+
+## 26 December: scheme study
+
+- **Scheme**: SETTLS, 30 min steps at TL126 (15 min at TL254), 3-D interpolation, cubic vertical. 60 min steps are unstable in long runs.
+- **SETTLS from ERA5 needs PR 161**: without it NaN after 12 steps (TL63, T_ref 250 K) or 19 (300 K); with it finite, T_ref 250 to 350 K, TL63 48 steps and TL126 24 h. With `implicit_factor=1` and 250 K at TL126, ps error is 70 hPa after 24 h.
+- **RK2**: the predictor took the explicit forcing from the departure point only. Averaging over both ends cuts the time-stepping error 6 times (TL63, 12 h, dt 15/30/60: .887/2.157/4.37 to .142/.327/.750 m/s; SETTLS .147/.363/1.248). Branch `claude/sl-rk2-predictor`.
+- **Transposed transforms**: `FastSphericalHarmonics(transpose_levels=True)`, branch `claude/transposed-transforms`. 8 x v5e, y split, compiler estimate without kernels or communication waits: TL126 SETTLS 2.96 to 1.01 ms, TL254 10.65 to 6.35. Not efficient if both x and y are split.
+- **0.7 degrees on a T4 (13 GB host)**: compile only with `basis_as_jax_arrays=True`. Per step fwd/grad: Eulerian Q254 522/1122 ms, SETTLS TL254 linear 111/578, cubic 162/out of memory.
+- **Vertical finite elements, layer-wise remap, quasi-cubic, reduced grids**: no gain that pays at 32 levels. Layer-wise prototype: branch `claude/sl-layerwise`.
+- **Mass**: SL gains 3 to 6 % of mass per year in Held-Suarez runs without a fixer.
