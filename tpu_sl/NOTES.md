@@ -296,3 +296,18 @@ Final before/after with that search (job i10, TL127 step, one member): monotone_
 - **Vertical finite elements, layer-wise remap, quasi-cubic, reduced grids**: no gain that pays at 32 levels. Prototype and benchmark scripts are in `schemes/`; they run on PRs 161 and 163 merged.
 - **Mass**: SL gains 3 to 6 % of mass per year in Held-Suarez runs without a fixer.
 - **Held-Suarez over a mountain, 800 days, against Eulerian Q126 (8 min)**, T rms K / u rms m/s / eddy energy (84 in the reference): TL126 SETTLS 30 min linear vertical 5.0/2.4/51, cubic 0.6/2.1/76, cubic without mass fixer 2.7/1.5/81; TL63 linear 4.5/4.7/42, cubic 1.1/1.9/54; Eulerian Q62 0.3/0.9/78. Another random start: 0.2 K, 0.4 m/s.
+
+## 26 December, evening: RK2 (30 min) against SIL3 (6 min), both T126 on 384 x 192, 32 levels
+
+RK2 is the corrected scheme of PR 161 (`d9e648f`). Without it, RK2 at 30 min has 24 h wind errors of 5.7 m/s near steep terrain: never test a branch without it (`claude/sl-physical-limits` lacks it).
+
+- **Speed on v5e**, ms per 30 min simulated, forward / with gradient: `tensorfloat32` SIL3 29.8 / 86.1, RK2 28.5 / 79.2, RK2 after `0e8c0ea` (no integer division in the kernel) 25.4 / 71.8. Default precision, before `0e8c0ea`: SIL3 41.5 / 105.6, RK2 29.9 / 81.1. 256 x 128, `tensorfloat32`: SIL3 16.0, RK2 9.0. The earlier factor of 6.4 compared SETTLS on 256 x 128 with SIL3 on 379 x 190 at default precision.
+- **Remaining polar cost**: capping longitude displacements at 12 / 5 / 2 cells took 26.2 / 23.5 / 20.1 ms before `0e8c0ea` (28.5 without a cap). Latitude limit 1 instead of 3 rows: -0.4 ms.
+- **24 h against ERA5**, wind m/s / T K / ps hPa, dates a; b (T4, default precision). Surface pressure adjusted to the orography of the model: SIL3 4.24/1.31/2.71; 4.77/1.51/3.56, RK2 4.27/1.30/2.54; 4.77/1.50/3.40. Raw surface pressure: SIL3 4.30/1.33/4.13; 4.80/1.53/4.88, RK2 5.72/1.51/2.75; 6.26/1.72/3.81. RK2 at 15 min from raw: 4.10/1.27/2.58 (a). NeuralGCM's encoder adjusts the pressure, the ERA5 notebooks do not.
+- **24 h against SIL3 at T254**, dates a; b, starts with T126 detail: SIL3 1.52; 1.74 m/s, RK2 2.35; 2.52, off-centering 0.05 2.16; 2.33, 0.1 2.07; 2.25 (but worse ps), 15 min 1.64; 1.94.
+- **`tensorfloat32`**, same test from T84 starts, date a: SIL3 1.213 to 1.230 m/s, .33 to .40 hPa; RK2 1.506 to 1.513 m/s, .56 to .59 hPa.
+- **Vertical limit**: 2 levels per step changes no error on either date (at most 4e-7 of points clamped, every 3 h), 1 level clamps up to 3e-5 with almost no effect. Limits 3, 6 to 2, 2 save 1.5% of the time on one chip.
+- **Digital filter (6 h)**, 256 x 128, RK2, date a: mean |dps/dt| at 2 h from raw 35 to 1.6 hPa / 3 h, adjusted 3.8 to 1.3; largest vertical displacement 12 to 1 levels, and 2 to 1. It barely changes 24 h errors and does not help RK2 from raw pressure.
+- **Remat**: v5e, no variant is faster. T4 (default precision) RK2 with each vertical level of the gather rematerialized: gradient 365 to 341 ms, 256 x 128 166 to 148 ms (separate jobs).
+- **Octahedral transforms**, T126 on v5e, us per field of 32 levels and round trip, `tensorfloat32`: full quadratic 85, octahedral quadratic 107 with 54% of the points.
+- **Transposed transforms** use the `tensorfloat32` matmuls (test in `0d3d866`). Not yet run on 8 chips.

@@ -65,3 +65,23 @@ def setup(grid, K):
                log_surface_pressure=g.to_modal(jnp.asarray(np.log(d['ps']), jnp.float32)), tracers={k: g.to_modal(jnp.asarray(d[k])) for k in ('specific_humidity', 'specific_cloud_liquid_water_content', 'specific_cloud_ice_water_content')})
   s = g.clip_wavenumbers(s)
   return g, c, f32(s), aux, filtering.exponential_filter(g, order=2)(g.to_modal(jnp.asarray(d['oro'])))
+# Test grids at T126 / T62 on denser Gaussian grids, and PREC=tf32 for the precision NeuralGCM trains with.
+def _g(M, nlat): return classmethod(lambda cls, **k: cls(longitude_wavenumbers=M, total_wavenumbers=M+1, longitude_nodes=2*nlat, latitude_nodes=nlat, latitude_spacing='gauss', **k))
+for _n, _a in dict(TQ126=(127,192), TC126=(127,256), TL62=(63,64), TQ62=(63,96), TC62=(63,128), F84=(85,128), F62=(63,128), TQ254=(255,384)).items(): setattr(sh.Grid, _n, _g(*_a))
+if os.environ.get('PREC') == 'tf32': sh.FAST_TRANSFORM_DOT_ALGORITHM = jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3
+_setup0 = setup
+def setup(grid, K):
+  """ERA: the ERA5 state at 0.7 degrees, truncated to any grid."""
+  case = os.environ.get('ERA')
+  if not case: return _setup0(grid, K)
+  from dinosaur import filtering
+  g, c, s, aux, _ = _setup_jw(grid, K); big = sh.Grid.TL255(); d = np.load(f'{case}_TL255.npz'); d = {k: (d[k][0] if d[k].ndim == 4 else d[k]) for k in d.files}; T = np.asarray(aux[xu.REF_TEMP_KEY]).reshape(-1, 1, 1)
+  if d['temperature'].shape[0] != len(T):  # The data has 32 levels: interpolate linearly in the vertical.
+    eta = lambda v: (lambda e: (e[1:] + e[:-1]) / 2)(np.asarray(v.a_boundaries) / 1013.25 + np.asarray(v.b_boundaries)); old, new = eta(_setup_jw('TL31', d['temperature'].shape[0])[1].vertical), eta(c.vertical)
+    j = np.clip(np.searchsorted(old, new) - 1, 0, len(old) - 2); w = np.clip((new - old[j]) / (old[j+1] - old[j]), 0, 1)[:, None, None]
+    d = {k: (x[j] * (1 - w) + x[j+1] * w if x.ndim == 3 and x.shape[0] == len(old) else x) for k, x in d.items()}
+  H = __import__('dataclasses').replace(g, spherical_harmonics_impl=sh.RealSphericalHarmonics); M, L = H.modal_shape
+  tr = lambda x: g.to_modal(H.to_nodal(H.clip_wavenumbers(jnp.asarray(np.pad(np.asarray(x)[..., :M, :L], [(0,0)]*(x.ndim-2)+[(0,max(0,M-x.shape[-2])),(0,max(0,L-x.shape[-1]))])))))
+  vor, div = sh.uv_nodal_to_vor_div_modal(big, jnp.asarray(d['u_component_of_wind'], jnp.float32), jnp.asarray(d['v_component_of_wind'], jnp.float32)); mod = lambda x: tr(big.to_modal(jnp.asarray(x, jnp.float32)))
+  s = pe.State(vorticity=tr(vor), divergence=tr(div), temperature_variation=mod(d['temperature'] - T), log_surface_pressure=mod(np.log(d['ps'])), tracers={k: mod(d[k]) for k in ('specific_humidity', 'specific_cloud_liquid_water_content', 'specific_cloud_ice_water_content')})
+  return g, c, f32(g.clip_wavenumbers(s)), aux, filtering.exponential_filter(g, order=2)(mod(d['oro']))
