@@ -343,3 +343,8 @@ Compiled ahead of time for 4 x v5e; not measured on chips yet. `est` is the comp
 - **PR 163 with split levels** interpolates the vertical velocity at the midpoint with 'matmul': its 33 levels are not divisible among chips, so everything is gathered. This is most of the 16.37 ms. The latitude layout does not move less data than PR 163, it computes less.
 - **Implicit solve with split levels**: gathering temperature and divergence once before the products, and sending the last boundary of the vertical velocity on its own, saves 15 of 147 MiB on z4.
 - The devices of the two meshes must have the same order in JAX, so the latitude layout as prototyped needs a mesh with axes ('y', 'z', 'x').
+- **y4 with gradient** (estimate): ring transforms 8.75 ms and 213 MiB, transposed 8.25 ms and 242 MiB. y2 forward, ring: 6.42 ms and 71 MiB.
+
+## 64 levels, stability
+
+Held-Suarez, 60 days, T126, `tensorfloat32`, no fixer: SIL3 and RK2 with vertical limits 5 and 2 are finite; against SIL3 the RK2 runs differ by 0.46 and 0.35 m/s, 0.25 and 0.27 K (rms); mass +0.01 and +0.05 % per year.
