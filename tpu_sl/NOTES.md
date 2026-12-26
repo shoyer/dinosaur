@@ -295,3 +295,4 @@ Final before/after with that search (job i10, TL127 step, one member): monotone_
 - **0.7 degrees on a T4 (13 GB host)**: compile only with `basis_as_jax_arrays=True`. Per step fwd/grad: Eulerian Q254 522/1122 ms, SETTLS TL254 linear 111/578, cubic 162/out of memory.
 - **Vertical finite elements, layer-wise remap, quasi-cubic, reduced grids**: no gain that pays at 32 levels. Prototype and benchmark scripts are in `schemes/`; they run on PRs 161 and 163 merged.
 - **Mass**: SL gains 3 to 6 % of mass per year in Held-Suarez runs without a fixer.
+- **Held-Suarez over a mountain, 800 days, against Eulerian Q126 (8 min)**, T rms K / u rms m/s / eddy energy (84 in the reference): TL126 SETTLS 30 min linear vertical 5.0/2.4/51, cubic 0.6/2.1/76, cubic without mass fixer 2.7/1.5/81; TL63 linear 4.5/4.7/42, cubic 1.1/1.9/54; Eulerian Q62 0.3/0.9/78. Another random start: 0.2 K, 0.4 m/s.
