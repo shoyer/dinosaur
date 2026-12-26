@@ -803,6 +803,26 @@ class GridTest(parameterized.TestCase):
         atol=2e-5,
     )
 
+  def testTransposeLevelsPrecision(self):
+    if len(jax.devices()) < 4:
+      self.skipTest('needs 4 devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:4]).reshape(1, 1, 4), ['z', 'x', 'y']
+    )
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=functools.partial(
+            spherical_harmonic.FastSphericalHarmonics,
+            transform_precision='tensorfloat32',
+            transpose_levels=True,
+        ),
+        spmd_mesh=mesh,
+    )
+    nodal = jnp.ones((8,) + grid.nodal_shape, jnp.float32)
+    round_trip = lambda x: grid.to_nodal(grid.to_modal(x))
+    jaxpr = str(jax.make_jaxpr(round_trip)(nodal))
+    self.assertEqual(jaxpr.count('dot_general['), 4)
+    self.assertEqual(jaxpr.count('precision=BF16_BF16_F32_X3'), 4)
+
   @parameterized.product(
       grid_ctor=[
           spherical_harmonic.Grid.T21,
