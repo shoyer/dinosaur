@@ -145,6 +145,33 @@ class SequentialTest(parameterized.TestCase):
     expected = gradient(_function)(self.x)
     np.testing.assert_allclose(actual, expected, rtol=1e-5)
 
+  @parameterized.parameters(False, True)
+  def test_save_expensive(self, batched):
+    matrix = np.random.default_rng(1).normal(size=(5, 5)).astype(np.float32)
+
+    def function(x):
+      y = jnp.einsum('ij,...j->...i', matrix, jnp.sin(x))
+      return jnp.exp(jnp.tanh(y**2)) * jnp.cos(y)
+
+    checkpointed = sequential.sequential(
+        jax.checkpoint(function, policy=sequential.save_expensive)
+    )
+
+    def gradient(function):
+      function = jax.vmap(function) if batched else function
+      return jax.grad(lambda x: (function(x) ** 2).sum())
+
+    x = self.x[0]
+    actual = jax.jit(gradient(checkpointed))(x)
+    expected = jax.jit(gradient(function))(x)
+    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+
+    def residual_size(function):
+      _, vjp = jax.vjp(jax.vmap(function), x)
+      return sum(y.size for y in jax.tree.leaves(vjp))
+
+    self.assertLess(residual_size(checkpointed), residual_size(function))
+
   def test_closure(self):
     @jax.vmap
     def loss_gradient(x):

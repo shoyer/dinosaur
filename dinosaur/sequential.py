@@ -47,6 +47,32 @@ from jax.interpreters import mlir
 import jax.numpy as jnp
 
 
+# Operations whose results are expensive to compute, compared to their size.
+_EXPENSIVE_PRIMITIVES = (
+    'dot_general',
+    'semi_lagrangian_pallas',
+)
+
+
+def save_expensive(primitive: core.Primitive, *_, **__) -> bool:
+  """Policy for `jax.checkpoint` that fits time steps.
+
+  Reverse mode stores many arrays per step that are cheap functions of a few
+  others. With this policy it only stores the results of matrix products, such
+  as spherical harmonic transforms, and of the interpolation of semi-Lagrangian
+  schemes, and recomputes the rest:
+
+    step_fn = jax.checkpoint(step_fn, policy=sequential.save_expensive)
+
+  Args:
+    primitive: operation to decide about.
+
+  Returns:
+    Whether to store its results.
+  """
+  return primitive.name in _EXPENSIVE_PRIMITIVES
+
+
 def sequential(function: Callable[..., Any]) -> Callable[..., Any]:
   """Returns `function`, but `vmap` evaluates it for one member at a time."""
 
