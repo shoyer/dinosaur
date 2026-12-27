@@ -345,6 +345,9 @@ Compiled ahead of time for 4 x v5e; not measured on chips yet. `est` is the comp
 - The devices of the two meshes must have the same order in JAX, so the latitude layout as prototyped needs a mesh with axes ('y', 'z', 'x').
 - **y4 with gradient** (estimate): ring transforms 8.75 ms and 213 MiB, transposed 8.25 ms and 242 MiB. y2 forward, ring: 6.42 ms and 71 MiB.
 
+- **Before the 8-chip job**: all its gradient layouts compile for v5e with JAX 0.11.2 (loop of 8 steps, T126, 32 levels). The SIL3 gradients also run at T21 on 8 fake CPU devices with JAX 0.10.2, with the same surface pressure as one device.
+- **Compiler crash on CPU**: JAX 0.11.2 crashes (segmentation fault in `backend_compile_and_load`) on the gradient of ring transforms if x or y is split in exactly two, also on main and for one round trip of the transforms (`scripts/ring_gradient_crash.py`). JAX 0.10.2 is fine, and so is compiling for v5e. With two devices the loops in `_allgather_matmul_twoway` and `_matmul_reducescatter_twoway` run zero times; skipping them (`if axis_size > 2:`) avoids the crash. Not reproduced in pure JAX yet.
+
 ## 64 levels, stability
 
 Held-Suarez, 60 days, T126, `tensorfloat32`, no fixer: SIL3 and RK2 with vertical limits 5 and 2 are finite; against SIL3 the RK2 runs differ by 0.46 and 0.35 m/s, 0.25 and 0.27 K (rms); mass +0.01 and +0.05 % per year.
