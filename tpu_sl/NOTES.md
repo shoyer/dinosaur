@@ -411,3 +411,21 @@ SIL3 step); the rest is copies and fusions lost between stages.
 - **Effect** [M realf], T126, 32 levels, from ERA5 with a digital filter: after 24 h all ring layouts are 12 to 14 K rms from one chip (RK2) or NaN (SIL3); transposed transforms 0.10 and 0.16 K. Ring timings of that run with RK2 are not valid either.
 - **Workaround**: `claude/tpu-dot-precision` uses the enums on TPU. 0 of 280 products lose precision.
 - The CPU compiler crash above (gradients of ring transforms) does not happen in JAX 0.12.2.
+
+## Four v5e chips from ERA5, 27 December [M fixf, JAX 0.12.2]
+
+T126 on 384 x 192, 32 levels, `tensorfloat32`, ERA5 with adjusted surface pressure and a 6 h digital filter. ms per 30 min simulated: one RK2 step or five SIL3 steps. "lat" is the latitude layout of the advection. All splits stay within 0.10 K (RK2) and 0.17 K (SIL3) rms of one chip after 24 h. These replace the numbers from idealised winds (1 chip RK2 19.5, best 6.4).
+
+| split | RK2 forward | RK2 gradient | SIL3 forward | SIL3 gradient |
+|---|---|---|---|---|
+| 1 chip | 25.3 | 68.9 | 29.2 | 91.0 |
+| y2, ring | 13.2 | 38.0 | 28.9 | 64.5 |
+| z2 (lat) | 13.9 | 40.2 | 18.0 | 53.9 |
+| y4, ring | 10.5 | 29.9 | | |
+| y4, transposed | 9.7 | 27.5 | 22.2 | 44.0 |
+| z4 (lat) | 9.8 | 28.7 | 13.4 | 37.9 |
+| z2 y2 (lat) | 9.9 | 28.9 | 16.0 | 38.2 |
+| z2 x2 (lat) | 11.7 | 32.8 | 16.8 | 43.4 |
+| z2 y2, PR 163 | 13.3 | 47.6 | | |
+
+- The precision workaround (`f6a8cad`, PR 161) is checked on 4 chips with JAX 0.11.2: surface fields have the error of one chip for y4, z4, x4.
