@@ -49,6 +49,19 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
       resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
     self.assertEqual(resolved, expected)
 
+  @parameterized.parameters(
+      ('tensorfloat32', jax.lax.Precision.HIGH),
+      (jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jax.lax.Precision.HIGH),
+      (jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jax.lax.Precision.HIGHEST),
+      ('bfloat16', jax.lax.DotAlgorithmPreset.BF16_BF16_F32),
+  )
+  def test_no_multi_pass_algorithms_on_tpu(self, precision, expected):
+    # XLA:TPU can drop them, see _TPU_PRECISIONS.
+    x = np.zeros((2, 2), np.float32)
+    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
+      resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
+    self.assertEqual(resolved, expected)
+
   def test_float64_resolves_to_highest(self):
     x = np.zeros((2, 2), np.float64)
     resolved = jax_numpy_utils.resolve_dot_precision(None, x, x)
