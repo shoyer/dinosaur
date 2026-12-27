@@ -348,3 +348,21 @@ Compiled ahead of time for 4 x v5e; not measured on chips yet. `est` is the comp
 ## 64 levels, stability
 
 Held-Suarez, 60 days, T126, `tensorfloat32`, no fixer: SIL3 and RK2 with vertical limits 5 and 2 are finite; against SIL3 the RK2 runs differ by 0.46 and 0.35 m/s, 0.25 and 0.27 K (rms); mass +0.01 and +0.05 % per year.
+
+## Compiling the Pallas kernels faster (27 December, one v5e chip)
+
+RK2 (30 min), T126 on 384 x 192, 32 levels, vertical limit 2, `tensorfloat32`.
+Compile times are of the gradient and include lowering.
+
+| loops over registers | forward ms | gradient ms | compile s |
+|---|---|---|---|
+| none (unrolled) | 25.28 | 71.42 | 173 |
+| all, of traced length (f6e5d4c) | 26.00 | 72.74 | 68 |
+| all, of fixed length | 26.00 | 72.74 | 60 |
+| fixed length, stencils unrolled over `p` (5fedd19) | 25.51 | 71.83 | 61 |
+| fixed length, nested over levels and `p`, stencils unrolled over `p` | 25.54 | 71.92 | 61 |
+| over levels only | 25.46 | 71.74 | 82 |
+| all, of fixed length, 4 instead of 6 kinds of columns | 26.39 | 74.46 | 58 |
+
+A nested `jit` does not help: Pallas inlines it at every call, and does not cache
+its lowering (`_uncacheable_primitives` in JAX 0.11.2).
