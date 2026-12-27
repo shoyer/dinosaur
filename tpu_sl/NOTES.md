@@ -366,3 +366,36 @@ Compile times are of the gradient and include lowering.
 
 A nested `jit` does not help: Pallas inlines it at every call, and does not cache
 its lowering (`_uncacheable_primitives` in JAX 0.11.2).
+
+Loop structure of 5fedd19 at other sizes, against fully unrolled: 384 x 192 with
+64 levels (vertical limit 5) 64.1 / 195.9 ms against 63.5 / 194.7, gradient
+compiled in 45 s against 207; 256 x 128 with 32 levels 9.18 / 25.5 ms against
+8.97 / 25.2, 41 s against 110.
+
+## Tracing the stages of a step once (27 December, one v5e chip)
+
+`scripts/loop_over_stages.patch` (prototype on a tree that merges several
+branches, chosen by the environment variable `SCAN`). T126 on 384 x 192,
+`tensorfloat32`, equal to the unrolled steps up to rounding (T21, CPU). SIL3
+steps are 6 min, RK2 steps 30 min. The last stage of SIL3 is the new state, so
+that a step is 3 equal stages.
+
+| scheme, levels | `SCAN` | forward ms | gradient ms | compile s, gradient | MiB, gradient |
+|---|---|---|---|---|---|
+| SIL3, 32 | none (now) | 5.94 | 17.21 | 23 | 1212 |
+| | stack: 6 running sums | 7.79 | 23.59 | 13 | 2399 |
+| | switch: `lax.switch` over the implicit solves | 7.92 | 23.76 | 13 | 2331 |
+| | short: 2 right-hand sides | 6.03 | 21.86 | 13 | 2385 |
+| | remat: short, with `jax.checkpoint` | 6.03 | 20.02 | 15 | 763 |
+| | flat: no loop, last stage is the new state | 5.91 | 17.82 | 22 | 1182 |
+| SIL3, 64 | none (now) | 15.13 | 42.35 | 20 | 2500 |
+| | stack | 18.62 | 57.95 | 12 | 4888 |
+| | short | 16.56 | 53.78 | 11 | 4817 |
+| | flat | 15.11 | 42.52 | 20 | 2570 |
+| RK2, 32 | none (now) | 25.50 | 71.83 | 61 | 1598 |
+| | all | 29.76 | 132.18 | 36 | 5385 |
+| | split: passive tracers after the loop | 32.39 | 130.90 | 44 | 5299 |
+| | allremat | 29.77 | 130.76 | 60 | 2791 |
+
+Profiles: matrix multiplications take as long in a loop (3.3 against 3.4 ms per
+SIL3 step); the rest is copies and fusions lost between stages.

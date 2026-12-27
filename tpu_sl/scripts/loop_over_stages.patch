@@ -1,0 +1,169 @@
+--- a/dinosaur/time_integration.py
++++ b/dinosaur/time_integration.py
+@@ -998,7 +998,7 @@
+   return step_fn
+ 
+ 
+-def imex_rk_sil3(
++def _imex_rk_sil3(
+     equation: ImplicitExplicitODE,
+     time_step: float,
+ ) -> TimeStepFn:
+@@ -1372,3 +1372,135 @@
+ exponential_leapfrog_step_filter = (
+     leapfrog_utils.exponential_leapfrog_step_filter
+ )
++
++
++def imex_rk_sil3(equation, time_step):
++  """SIL3 with a loop over its stages: env SCAN = none, stack, switch, fonly."""
++  import os
++  import numpy as np
++  from dinosaur import primitive_equations as pe
++  mode = os.environ.get('SCAN', 'none')
++  short = mode in ('short', 'remat')
++  mode = 'stack' if short else mode
++  if mode == 'none':
++    return _imex_rk_sil3(equation, time_step)
++  dt = time_step
++  if mode == 'flat':  # Unrolled, but with the last stage as the new state.
++    exs, ims = [[1/3], [1/6, 1/2], [1/2, -1/2, 1]], [[1/6], [1/3, 0], [3/8, 0, 3/8]]
++    def flat_step(y0):
++      y, fs, gs = y0, [], []
++      for a, b, e in zip(exs, ims, (1/6, 1/3, 1/4)):
++        fs.append(equation.explicit_terms(y))
++        gs.append(equation.implicit_terms(y) if len(gs) != 1 else None)
++        terms = [(w, x) for w, x in [*zip(a, fs), *zip(b, gs)] if w]
++        ws = [dt * w for w, _ in terms]
++        rhs = jax.tree_util.tree_map(
++            lambda u, *xs: u + sum(w * x for w, x in zip(ws, xs)),
++            y0, *[x for _, x in terms])
++        y = equation.implicit_inverse(rhs, dt * e)
++      return y
++    return flat_step
++  # The last stage is the new state, since the scheme is stiffly accurate.
++  ex = dt * np.array([[1/3, 0, 0], [1/6, 1/2, 0], [1/2, -1/2, 1]])
++  im = dt * np.array([[1/6, 0, 0], [1/3, 0, 0], [3/8, 0, 3/8]])
++  eta = [dt / 6, dt / 3, dt / 4]
++  tm = jax.tree_util.tree_map
++
++  def step_fn(y0):
++    cast = lambda x: jnp.asarray(x, jnp.float32)
++    def solve(y, k):
++      if mode == 'stack':
++        mats = []
++        old = pe._INV
++        def grab(m):
++          mats.append(m)
++          return m
++        try:
++          pe._INV = grab
++          for e in eta:
++            jax.eval_shape(lambda s: equation.implicit_inverse(s, e), y)
++          stacked = cast(np.stack(mats))
++          pe._INV = lambda m: stacked[k]
++          return equation.implicit_inverse(y, eta[0])
++        finally:
++          pe._INV = old
++      return jax.lax.switch(
++          k, [lambda s, e=e: equation.implicit_inverse(s, e) for e in eta], y)
++    def body(carry, k):
++      y, fs, gs = carry
++      f = equation.explicit_terms(y)
++      g = equation.implicit_terms(y)
++      # Weights of this term in the right-hand sides of all stages.
++      fs = tm(lambda s, x: s + cast(ex)[:, k].reshape((3,) + (1,) * x.ndim) * x, fs, f)
++      gs = tm(lambda s, x: s + cast(im)[:, k].reshape((3,) + (1,) * x.ndim) * x, gs, g)
++      rhs = tm(lambda u, a, b: u + a[k] + b[k], y0, fs, gs)
++      return (solve(rhs, k), fs, gs), None
++    if short:
++      # Right-hand sides of this stage and the next two, shifted every stage.
++      shift = lambda w: np.array(
++          [[w[k + j][k] if k + j < 3 else 0 for k in range(3)] for j in range(3)])
++      wf, wg = cast(shift(ex)), cast(shift(im))
++      def short_body(carry, k):
++        y, r1, r2 = carry
++        f = equation.explicit_terms(y)
++        g = equation.implicit_terms(y)
++        add = lambda j, r: tm(lambda r, f, g: r + wf[j, k] * f + wg[j, k] * g, r, f, g)
++        return (solve(add(0, r1), k), add(1, r2), add(2, y0)), None
++      return jax.lax.scan(jax.checkpoint(short_body) if os.environ['SCAN'] == 'remat' else short_body, (y0, y0, y0), jnp.arange(3))[0][0]
++    zeros = tm(lambda x: jnp.zeros((3,) + x.shape, x.dtype), y0)
++    (y, _, _), _ = jax.lax.scan(body, (y0, zeros, zeros), jnp.arange(3))
++    return y
++
++  return step_fn
++
++
++_semi_lagrangian_crank_nicolson_rk2 = semi_lagrangian_crank_nicolson_rk2
++
++
++def semi_lagrangian_crank_nicolson_rk2(equation, time_step, **kwargs):
++  """RK2 with a loop over its stages: env SCAN = none, all, split."""
++  import os
++  mode = os.environ.get('SCAN', 'none')
++  if mode == 'none':
++    return _semi_lagrangian_crank_nicolson_rk2(equation, time_step, **kwargs)
++  dt = time_step
++  half = dt / 2
++  tm = jax.tree_util.tree_map
++
++  def step_fn(x0):
++    full = x0
++    if mode.startswith('split'):  # Passive tracers are transported once, after the loop.
++      x0 = x0.replace(tracers={})
++
++    def body(carry, first):
++      x, v0, departure, bracket = carry
++      n, v = equation.nonadvective_terms_and_velocities(x)
++      l = equation.implicit_terms(x)
++      bracket = tm(
++          lambda b, x, l, n: jnp.where(first, x + half * (l + n), b),
++          bracket, x, l, n)
++      v_mid = tm(lambda a, b: jnp.where(first, b, 0.5 * (a + b)), v0, v)
++      # Compiled once each, since the first stage needs no interpolation.
++      departure = jax.lax.cond(
++          first,
++          lambda v, d: equation.departure_points(v, dt),
++          lambda v, d: equation.departure_points(v, dt, initial_guess=d),
++          v_mid, departure)
++      transported = equation.semi_lagrangian_transport(bracket, departure)
++      combined = tm(lambda t, n: t + half * n, transported, n)
++      x = equation.implicit_inverse(combined, half)
++      return (x, v, departure, bracket), None
++
++    zeros = lambda t: tm(lambda s: jnp.zeros(s.shape, s.dtype), t)
++    v_shape = jax.eval_shape(
++        lambda x: equation.nonadvective_terms_and_velocities(x)[1], x0)
++    d_shape = jax.eval_shape(lambda v: equation.departure_points(v, dt), v_shape)
++    carry = (x0, zeros(v_shape), zeros(d_shape), zeros(x0))
++    (x, _, departure, _), _ = jax.lax.scan(
++        jax.checkpoint(body) if mode.endswith('remat') else body, carry, jnp.array([True, False]))
++    if mode.startswith('split'):
++      moved = equation.semi_lagrangian_transport(full, departure)
++      x = x.replace(tracers=moved.tracers)
++    return x
++
++  return step_fn
+--- a/dinosaur/primitive_equations.py
++++ b/dinosaur/primitive_equations.py
+@@ -3458,6 +3458,9 @@
+   return R * surface_pressure * (pgf + geopotential)
+ 
+ 
++_INV = lambda x: x
++
++
+ def _get_implicit_term_matrix_hybrid(
+     eta, coords, reference_temperature, kappa, ideal_gas_constant, p_s_ref
+ ) -> np.ndarray:
+@@ -4340,8 +4343,7 @@
+     def named_vertical_matvec(name):
+       return jax.named_call(_vertical_matvec_per_wavenumber, name=name)
+ 
+-    inverse = np.linalg.inv(implicit_matrix)
+-    assert not np.isnan(inverse).any()
++    inverse = _INV(np.linalg.inv(implicit_matrix))
+     inverted_divergence = (
+         named_vertical_matvec('div_from_div')(
+             inverse[:, div, div], state.divergence
