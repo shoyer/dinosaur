@@ -72,6 +72,17 @@ _LEGACY_PRECISION_ALIASES = {
 }
 
 
+# The same 3 and 6 passes on TPU, in a form that the compiler keeps. From JAX
+# 0.10.2 (the oldest release checked) to 0.11.2, XLA:TPU drops an explicit
+# algorithm from plain matrix products in programs that run on several devices,
+# which then use a single bfloat16 pass. This hits transforms of surface fields.
+# TODO(shoyer): remove when JAX >= 0.12.0 is required.
+_TPU_PRECISIONS = {
+    lax.DotAlgorithmPreset.BF16_BF16_F32_X3: lax.Precision.HIGH,
+    lax.DotAlgorithmPreset.BF16_BF16_F32_X6: lax.Precision.HIGHEST,
+}
+
+
 def resolve_dot_precision(
     precision: jax.lax.PrecisionLike,
     *operands,
@@ -129,6 +140,11 @@ def resolve_dot_precision(
       and not _gpu_supports_bf16_dot_algorithms()
   ):
     return jax.lax.Precision.HIGHEST
+  if (
+      isinstance(precision, lax.DotAlgorithmPreset)
+      and jax.default_backend() == 'tpu'
+  ):
+    return _TPU_PRECISIONS.get(precision, precision)
   return precision
 
 
