@@ -402,3 +402,12 @@ that a step is 3 equal stages.
 
 Profiles: matrix multiplications take as long in a loop (3.3 against 3.4 ms per
 SIL3 step); the rest is copies and fusions lost between stages.
+
+## Lost precision on several TPUs, 27 December
+
+- **What**: with JAX 0.10.2 to 0.11.2 (libtpu 0.0.42 to 0.0.48), XLA:TPU drops `DotAlgorithmPreset` from a plain matrix product (no batch dimension left on the chip) in a program for several devices, and uses one bfloat16 pass. `Precision.HIGH` and `HIGHEST` are kept. Fixed in JAX 0.12.0 (libtpu 0.0.50). Older releases not checked. `scripts/lost_precision.py` shows it without a TPU [C].
+- **In Dinosaur**: the inverse Fourier transform of fields with one level per chip, when a mesh is set (then the arguments are reversed). 9 of 280 products in a SIL3 step at T126 on z2 y2. Only since `'tensorfloat32'` means an explicit algorithm (`fa55e45`, 10 August).
+- **Size** [M split4f]: a field with mean 44.8 comes out up to 0.2 wrong (0.08 on average) instead of 8e-4. The same for y4, z4, x4, z2; none with full precision, transposed transforms, arguments not reversed, or two levels.
+- **Effect** [M realf], T126, 32 levels, from ERA5 with a digital filter: after 24 h all ring layouts are 12 to 14 K rms from one chip (RK2) or NaN (SIL3); transposed transforms 0.10 and 0.16 K. Ring timings of that run with RK2 are not valid either.
+- **Workaround**: `claude/tpu-dot-precision` uses the enums on TPU. 0 of 280 products lose precision.
+- The CPU compiler crash above (gradients of ring transforms) does not happen in JAX 0.12.2.
