@@ -24,6 +24,7 @@ from jax import lax
 from jax.experimental import shard_map
 import jax.numpy as jnp
 import numpy as np
+import opt_einsum
 
 
 # pylint: disable=logging-fstring-interpolation
@@ -189,10 +190,71 @@ def divide(
   return _divide(x, y)
 
 
+def _split_in_two(x: jax.Array | np.ndarray, axis: int):
+  """Stacks `x` with only its first and only its second half along `axis`."""
+  xp = np if isinstance(x, np.ndarray) else jnp
+  shape = [1] * x.ndim
+  shape[axis] = x.shape[axis]
+  first = (np.arange(x.shape[axis]) < x.shape[axis] // 2).reshape(shape)
+  zero = np.zeros((), x.dtype)
+  return xp.stack([xp.where(first, x, zero), xp.where(first, zero, x)])
+
+
+def _einsum(*args, precision: jax.lax.PrecisionLike, **kwargs) -> jax.Array:
+  """jnp.einsum with a resolved precision, also for matrix-vector products.
+
+  XLA:GPU turns products in which one side has nothing but summed and shared
+  dimensions into multiplications, and rounds each of them to bfloat16 if the
+  precision is a bfloat16 algorithm. Relative errors are then about 2e-3 on
+  Hopper and newer GPUs. On Ampere, this is limited to sums over one element,
+  and up to JAX 0.11.1 also to constant matrices. See
+  https://github.com/neuralgcm/dinosaur/issues/147.
+
+  Such products are written as matrix products here, by summing the two halves
+  of a summed dimension separately, with the same algorithm.
+
+  TODO(shoyer): remove once all supported versions of JAX include
+  https://github.com/openxla/xla/pull/52822.
+  """
+  einsum = functools.partial(jnp.einsum, precision=precision, **kwargs)
+  if not (
+      isinstance(precision, lax.DotAlgorithmPreset)
+      and precision.name.startswith('BF16')
+      and jax.default_backend() == 'gpu'
+  ):
+    return einsum(*args)
+  inputs, output, operands = opt_einsum.parser.parse_einsum_input(args)
+  if len(operands) != 2:
+    return einsum(*args)
+  terms = inputs.split(',')
+  operands = list(operands)
+  sizes = {k: n for t, x in zip(terms, operands) for k, n in zip(t, x.shape)}
+  summed = [k for k in terms[0] if k in terms[1] and k not in output]
+  if not summed:
+    return einsum(*args)
+
+  summed = max(summed, key=lambda k: sizes[k])
+  if sizes[summed] == 1:
+    for i, (term, x) in enumerate(zip(terms, operands)):
+      padding = [(0, int(k == summed)) for k in term]
+      xp = np if isinstance(x, np.ndarray) else jnp
+      operands[i] = xp.pad(x, padding)
+
+  extra = ''
+  old_terms = tuple(terms)
+  for i, (term, other) in enumerate(zip(old_terms, old_terms[::-1])):
+    if all(sizes[k] == 1 for k in term if k in output and k not in other):
+      extra += opt_einsum.get_symbol(1000 + i)
+      terms[i] = extra[-1] + term
+      operands[i] = _split_in_two(operands[i], term.index(summed))
+  result = einsum(f'{terms[0]},{terms[1]}->{extra}{output}', *operands)
+  return result.sum(axis=tuple(range(len(extra))))
+
+
 def precise_einsum(*args, precision: jax.lax.PrecisionLike = None, **kwargs):
   """einsum with a platform-independent explicit precision by default."""
   precision = resolve_dot_precision(precision, *args)
-  return jnp.einsum(*args, precision=precision, **kwargs)
+  return _einsum(*args, precision=precision, **kwargs)
 
 
 def precise_dot(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -203,6 +265,8 @@ def precise_dot(a: jax.Array, b: jax.Array) -> jax.Array:
   precision treatment as einsums (verified supported by XLA:GPU for
   matvec/GEMV shapes).
   """
+  if a.ndim and b.ndim == 1:
+    return precise_einsum('...i,i->...', a, b)
   return jnp.dot(a, b, precision=resolve_dot_precision(None, a, b))
 
 
@@ -224,7 +288,7 @@ def _single_device_dot_cumsum(
   out_axes = list(range(x.ndim))
   out_axes[axis] = x.ndim
   precision = resolve_dot_precision(None, w, x, lhs_exact_in_bf16=True)
-  return jnp.einsum(
+  return _einsum(
       w,
       [axis, x.ndim],
       x,
@@ -624,7 +688,7 @@ def sharded_einsum(
 
   if mesh is None:
     # validation complete; calculate non-sharded einsum if no mesh supplied
-    return jnp.einsum(subscripts, lhs, rhs, precision=precision)
+    return _einsum(subscripts, lhs, rhs, precision=precision)
 
   reduce_subscript = _determine_reduce_subscript(*all_subscripts, rhs_spec)
   transfer_subscript = _determine_transfer_subscript(*all_subscripts, out_spec)

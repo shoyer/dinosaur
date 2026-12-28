@@ -68,6 +68,54 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
     self.assertEqual(resolved, jax.lax.Precision.HIGHEST)
 
 
+class EinsumTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      ('mjl,...ml->...mj', (3, 4, 5), (1, 3, 5)),
+      ('mjl,...ml->...mj', (3, 4, 5), (3, 5)),
+      ('mjl,...ml->...mj', (3, 4, 5), (2, 3, 5)),
+      ('h,hml->ml', (5,), (5, 3, 4)),
+      ('lgh,...hml->...gml', (4, 1, 5), (5, 3, 4)),
+      ('lgh,...hml->...gml', (4, 5, 1), (1, 3, 4)),
+      ('lgh,...hml->...gml', (4, 1, 1), (1, 1, 4)),
+      ('y,...xy->...', (5,), (3, 4, 5)),
+      ('y,...xy->...', (5,), (4, 5)),
+      ('ab,b->a', (3, 5), (5,)),
+  )
+  def test_no_matrix_vector_products_on_gpu(self, subscripts, *shapes):
+    # XLA:GPU computes matrix-vector products with bfloat16 algorithms
+    # inaccurately.
+    rng = np.random.default_rng(0)
+    arrays = [rng.normal(size=shape).astype(np.float32) for shape in shapes]
+    expected = np.einsum(subscripts, *arrays)
+
+    def f(*arrays):
+      return jax_numpy_utils.precise_einsum(subscripts, *arrays)
+
+    with mock.patch.object(jax, 'default_backend', return_value='gpu'):
+      with mock.patch.object(
+          jax_numpy_utils,
+          '_gpu_supports_bf16_dot_algorithms',
+          return_value=True,
+      ):
+        jaxpr = jax.make_jaxpr(f)(*arrays)
+        actual = f(*arrays)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+    (dot,) = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
+    self.assertEqual(
+        dot.params['precision'], jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6
+    )
+    contracting_dims, batch_dims = dot.params['dimension_numbers']
+    for operand, contracting, batch in zip(
+        dot.invars, contracting_dims, batch_dims, strict=True
+    ):
+      shape = operand.aval.shape
+      free = set(range(len(shape))) - {*contracting, *batch}
+      self.assertGreater(np.prod([shape[i] for i in contracting]), 1)
+      self.assertGreater(np.prod([shape[i] for i in free]), 1)
+
+
 class AccurateLogTest(absltest.TestCase):
 
   def test_accurate_log(self):
