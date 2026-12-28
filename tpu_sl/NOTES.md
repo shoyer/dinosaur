@@ -509,3 +509,34 @@ ms per SIL3 step, before -> after, two runs each agree to 1.5 %:
 On 1 / 2 / 4 chips (split by level), after: 5.59 / 3.55 / 2.61 forward, 17.7 / 10.9 / 7.4 gradient. Before: 5.84 / 3.60 / 2.68 and 18.2 / 10.8 / 7.6.
 
 Difference of the explicit tendencies, new against old formula, relative rms: 3e-16 in float64, 1.5e-7 in float32, where both are 2e-6 from float64.
+
+NeuralGCM's released 2.8 degree model on a T4, 5 days from the demo state: 134 -> 130 ms per simulated hour. New against old code differs like two runs of the old code: 1.3 mm in 500 hPa height at day 5.
+
+## GPU: gradients of gathers, and RK2 against SIL3 on an A100, 28 December [M, Colab, JAX 0.12.2]
+
+One step, 32 levels, 3 tracers, idealized state. ms forward / with gradient, and MiB with gradient:
+
+| | A100 | T4 |
+|---|---|---|
+| RK2 T126 on 256 x 128, main | 21.7 / 107, 6790 | 194 / 573, 6915 |
+| same, custom JVP (`b2193ce`) | 19.8 / 44.7, 1513 | 183 / 310, 1634 |
+| same, binary search for all axes (`04691ec`) | 20.1 / 45.1, 1514 | |
+| SIL3 T126 on 384 x 192, main | 12.0 / 22.6 | 48.3 / 116 |
+| same, fewer transforms | 11.0 / 22.5 | 46.7 / 119 |
+| SIL3 T62 on 192 x 96, main | 4.72 / 10.2 | 14.4 / 25.5 |
+| same, fewer transforms | 4.35 / 10.1 | 14.8 / 25.2 |
+
+T126 on 384 x 192, ms per 30 min (one RK2 step or five SIL3 steps, scan over 8 steps), everything merged, ERA5 at 32 levels and an idealized state at 64:
+
+| A100 | RK2 | SIL3 | ratio |
+|---|---|---|---|
+| 32 levels, forward | 39.9 | 41.7 | 1.05 |
+| 32 levels, gradient | 94.5 | 102.6 | 1.09 |
+| 64 levels, forward | 78.7 | 73.9 | 0.94 |
+| 64 levels, gradient | 189.7 | 221.9 | 1.17 |
+
+Full precision instead of `tensorfloat32`: RK2 40.1 / 95.0, SIL3 43.9 / 106.8.
+
+## Batching, dropped
+
+`sequential` and the checkpoint policy only help with several members per device. For one member on a v5e: 17.4 ms with gradient, 18.5 with the policy, and no less memory (1088 MiB per step). Training uses one member per device, so there is no PR.
