@@ -553,9 +553,28 @@ ERA5, `tensorfloat32`, PRs 161, 163, 164, 165 merged, ms per 30 min: H100 RK2 6.
 
 - Compute stencils from flat queries: otherwise XLA:GPU transposes every index and weight, and in JAX 0.12 also all that the loop reads.
 - Reverse mode: checkpoint the body of the scan over levels, or the indices of all levels are stored. Compute the products of weights once, outside: inside, the scatter recomputes them for each channel.
-- Of the gradient step on an H100, about a third is `scatter-add` (float atomics). The interpolation costs 1.7 ms forward and about 15 with gradient; the rest of the step 6 and 15.
+- Of the gradient step on an H100, about a third is `scatter-add`. The atomics are not the main cost, see below. The interpolation costs 1.7 ms forward and about 15 with gradient; the rest of the step 6 and 15.
 - A Warp prototype of a GPU kernel took 6.1 / 31.4 (H100): no CUDA kernel needed.
 - XLA:GPU rounds products that are no matrix products to bfloat16 with the bfloat16 algorithms (issue 147), also `x * d_sigma` written as an einsum. Fixed in PR 161.
+
+### Scatters: atomics or not [M, H100, JAX 0.12.2]
+
+Adjoint of one transport alone, T126 on 384 x 192, 32 levels, departure points of an RK2 step from ERA5, ms for 7 / 4 channels:
+
+| | 7 channels | 4 channels |
+|---|---|---|
+| forward sum | 1.64 | 1.18 |
+| scatter with atomics (PR 165) | 8.35 | 3.55 |
+| without atomics (`unique_indices`, wrong results) | 6.88 | 3.75 |
+| owner per cell, other additions skipped in place | 8.84 | 3.20 |
+| owner per cell, other additions packed, 4 parts | 4.73 | 2.50 |
+| same, 16 parts | 4.42 | 2.70 |
+
+- The cost is per addition, not the atomics. Skipping an addition saves little, not visiting it does.
+- Owner per cell: `at[cell].max(query)` picks one query per base cell (80% of the queries). Their part is a sum over 64 regular shifts, which reads like the forward pass. The rest is packed with a cumulative sum and scattered in parts, each under `lax.cond`. Exact for any flow (1e-7), and 2.3 times faster on CPU too.
+- At most 8 queries share a base cell from ERA5 (more than 4 only in the clamped top and bottom levels).
+- 7 channels scattered as 4 + 3: 7.6 ms. Two owners per cell: slower than one.
+- Not in a PR. Expected gain about 5 of 27 ms per RK2 step with gradient. Scripts: scratch repository, gk/at.
 
 ## Batching, dropped
 
