@@ -584,3 +584,15 @@ Adjoint of one transport alone, T126 on 384 x 192, 32 levels, departure points o
 ## Batching, dropped
 
 `sequential` and the checkpoint policy only help with several members per device. For one member on a v5e: 17.4 ms with gradient, 18.5 with the policy, and no less memory (1088 MiB per step). Training uses one member per device, so there is no PR.
+
+## Limits in cells, and all levels in one kernel [G, v5e, JAX 0.12.2]
+
+- Limits are numbers of cells again. Defaults: 2 latitude cells, and the levels in 0.18 of sigma (180 hPa, 10 Pa/s for 30 minutes): 6 of 32, 13 of 64. Clamping at physical speeds hid how many cells the kernel has to hold.
+- From ERA5 at T126, 30 minutes are at most 1.07 rows (99.9%: 0.75, median 0.06). 2 rows allow 2 cells per step, 115 m/s here, but only 52 m/s for 31 km with steps of 20 minutes: use `semi_lagrangian_limits` for relatively long steps.
+- Slowdown at 64 levels: the kernel split levels at 56, and the ring had 16 rows for a window of 10. RK2 from ERA5, forward / with gradient: two slabs 90.5 / 304.7, one slab 58.6 / 181.6, exact ring 50.5 / 151.8.
+- With one slab the vertical limit hardly matters: 5, 13 and 31 levels take 50.0, 50.5 and 52.7 ms forward, 153, 152 and 181 with gradient.
+- The ring uses `step - n * ((step * (2**20 // n + 1)) >> 20)` for `step % n`, exact for up to 4096 steps and 250 rows.
+- The layout has the least levels x calls, and rings of 1 block of longitudes count 3 times. Memory: 80% of what `get_tpu_info` reports. Compiled offline for v5p, v6e and tpu7x, not timed there.
+- With #161, XLA stored nodal fields with levels contiguous (padded from 64 to 128): 61.9 instead of 49.7 ms forward, from the change-only transport alone, not from the predictor. `optimization_barrier` does not help. Pinning the results of the kernel does: 49.1. The gradient was not affected.
+- libtpu 0.0.50 now compiles forward steps and gradients with pinned results, at 32 and 64 levels.
+- Final timings from ERA5 with #161, forward / with gradient, ms per RK2 step on 1, 2, 4 and 8 chips. 32 levels: 23.6 / 68.3, 14.3 / 38.8, 9.4 / 25.2, 7.9 / 20.2. 64 levels: 49.1 / 148.8, 29.1 / 81.6, 17.6 / 51.0, 14.0 / 39.7. Five SIL3 steps at 64 levels on 1, 2 and 4 chips: 68.6 / 209.8, 41.2 / 119.1, 21.9 / 64.5.
