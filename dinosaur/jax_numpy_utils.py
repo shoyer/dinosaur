@@ -425,7 +425,7 @@ def _reversed_arg_order_einsum(
   in_subscripts, out_subscripts = subscripts.split('->')
   lhs_subscripts, rhs_subscripts = in_subscripts.split(',')
   new_subscripts = f'{rhs_subscripts},{lhs_subscripts}->{out_subscripts}'
-  return jnp.einsum(new_subscripts, y, x, **kwargs)
+  return _einsum(new_subscripts, y, x, **kwargs)
 
 
 def _allgather_matmul_twoway(
@@ -462,7 +462,7 @@ def _allgather_matmul_twoway(
   axis_size = lax.psum(1, axis_name)
 
   matmul = functools.partial(
-      _reversed_arg_order_einsum if reverse_arg_order else jnp.einsum,
+      _reversed_arg_order_einsum if reverse_arg_order else _einsum,
       einsum_spec,
       precision=precision,
   )
@@ -541,7 +541,7 @@ def _matmul_reducescatter_twoway(
   # http://google3/third_party/google_research/google_research/scaling_transformer_inference_efficiency/collectives.py;l=671;rcl=521587778
   axis_size = lax.psum(1, axis_name)
   matmul = functools.partial(
-      _reversed_arg_order_einsum if reverse_arg_order else jnp.einsum,
+      _reversed_arg_order_einsum if reverse_arg_order else _einsum,
       einsum_spec,
       precision=precision,
   )
