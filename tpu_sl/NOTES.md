@@ -547,13 +547,14 @@ One 30 min RK2 step, T126 on 384 x 192, 32 levels, ms forward / with gradient:
 |---|---|---|
 | `main` | 21.2 / 110.6 | 45.7 / 235.9 |
 | `main`, JAX 0.11.1 | 9.9 / 56.9 | 18.8 / 115.9 |
-| PR 165 | 7.1 / 28.2 | 12.9 / 55.3 |
+| PR 165, scatters only | 7.1 / 28.2 | 12.9 / 55.3 |
+| PR 165, owner per cell | 7.1 / 24.1 | 12.9 / 45.9 |
 
-ERA5, `tensorfloat32`, PRs 161, 163, 164, 165 merged, ms per 30 min: H100 RK2 6.5 / 27.1, SIL3 24.3 / 56.7; A100 12.1 / 54.6 and 40.7 / 100.3. 64 levels: H100 13.4 / 53.9 and 39.0 / 108.1; A100 24.3 / 110.8 and 70.9 / 215.1.
+ERA5, `tensorfloat32`, PRs 161, 163, 164, 165 merged, ms per 30 min: H100 RK2 6.5 / 22.9, SIL3 24.3 / 56.7; A100 12.1 / 44.4 and 40.7 / 100.3. 64 levels: H100 13.4 / 46.3 and 39.0 / 108.1; A100 24.3 / 91.0 and 70.9 / 215.1. With scatters only, RK2 with gradient took 27.1, 54.6, 53.9 and 110.8. The same code differs by up to 4% between machines.
 
 - Compute stencils from flat queries: otherwise XLA:GPU transposes every index and weight, and in JAX 0.12 also all that the loop reads.
 - Reverse mode: checkpoint the body of the scan over levels, or the indices of all levels are stored. Compute the products of weights once, outside: inside, the scatter recomputes them for each channel.
-- Of the gradient step on an H100, about a third is `scatter-add`. The atomics are not the main cost, see below. The interpolation costs 1.7 ms forward and about 15 with gradient; the rest of the step 6 and 15.
+- With scatters only, about a third of the gradient step on an H100 is `scatter-add`. The atomics are not the main cost, see below. The interpolation costs 1.7 ms forward and about 15 with gradient; the rest of the step 6 and 15.
 - A Warp prototype of a GPU kernel took 6.1 / 31.4 (H100): no CUDA kernel needed.
 - XLA:GPU rounds products that are no matrix products to bfloat16 with the bfloat16 algorithms (issue 147), also `x * d_sigma` written as an einsum. Fixed in PR 161.
 
@@ -574,7 +575,11 @@ Adjoint of one transport alone, T126 on 384 x 192, 32 levels, departure points o
 - Owner per cell: `at[cell].max(query)` picks one query per base cell (80% of the queries). Their part is a sum over 64 regular shifts, which reads like the forward pass. The rest is packed with a cumulative sum and scattered in parts, each under `lax.cond`. Exact for any flow (1e-7), and 2.3 times faster on CPU too.
 - At most 8 queries share a base cell from ERA5 (more than 4 only in the clamped top and bottom levels).
 - 7 channels scattered as 4 + 3: 7.6 ms. Two owners per cell: slower than one.
-- Not in a PR. Expected gain about 5 of 27 ms per RK2 step with gradient. Scripts: scratch repository, gk/at.
+- In PR 165: `_transpose_sums`. Scripts: scratch repository, gk/at.
+- Pad the packed queries with different stencils, not with point 0: additions to one point wait for each other, and the step took 73 instead of 24 ms.
+- Write the sum over the shifts by hand. The automatic transpose of the shifted slices took 81 ms.
+- One interpolation with gradient, 7 channels, artificial flows, scatters only / owner per cell: constant shift 14.4 / 13.3, random shifts of up to 3 cells 15.5 / 16.6, all points in 1/16 of the grid 13.3 / 18.2.
+- JAX before 0.12.1: `lax.custom_linear_solve` fails if only part of a pytree of unknowns has a tangent, so they are in one array. It is the only way to set a transpose that supports `vmap` (`linear_call` has no batching rule).
 
 ## Batching, dropped
 
