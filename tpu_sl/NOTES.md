@@ -429,3 +429,29 @@ T126 on 384 x 192, 32 levels, `tensorfloat32`, ERA5 with adjusted surface pressu
 | z2 y2, PR 163 | 13.3 | 47.6 | | |
 
 - The precision workaround (`f6a8cad`, PR 161) is checked on 4 chips with JAX 0.11.2: surface fields have the error of one chip for y4, z4, x4.
+
+## Where the time goes on four chips, and sharing the polar rows, 28 December [M varf, polef, regf, JAX 0.12.2]
+
+Same setup as above. ms per step.
+
+- **Polar imbalance**: with RK2, the kernel takes 6.19, 2.50, 2.51 and 4.28 ms from south to north, for bands of 48 rows. The mean is 3.87. The other chips wait in the next transfer. All 4-way layouts profiled are alike since each chip interpolates one band.
+- **Sharing**: every chip interpolates part of the k rows next to each pole. The split has to be by whole registers (8 levels x 128 longitudes): a register is as slow as its slowest point, and it holds levels m, M + m, 2 M + m, ... A split into contiguous levels leaves slow points in all registers and is slower than not sharing (y4, k = 2: 11.5 ms forward, 32.0 gradient).
+
+| split | k | forward | gradient |
+|---|---|---|---|
+| y4, transposed | 0 | 9.67 | 27.5 (fixf) |
+| | 1 | 9.67 | 26.4 |
+| | 2 | 9.58 | 25.7 |
+| | 3 | 9.75 | |
+| | 4 | 9.71 | 25.5 |
+| | 6 | 10.33 | |
+| z4 (lat, fewer gathers) | 0 | 9.60 (varf) | 28.6 (varf) |
+| | 2 | 9.77 | 27.1 |
+| | 4 | 9.88 | |
+| z2 y2 (lat) | 0 | 9.79 (varf) | 28.9 (fixf) |
+| | 2 | | 26.9 |
+
+- For y4 and k = 2 the slowest chip's kernel falls from 6.19 to 4.96 ms, but copies (+0.38), transfers (about +0.4), and fusions and reshapes (+0.24) use up nearly all of it in the forward step. One chip takes 25.2 and 68.8 ms.
+- **Fewer gathers** (`w`; a last level boundary travels on its own): z4 RK2 9.78 to 9.60, SIL3 2.685 to 2.644.
+- **One-shot collectives instead of rings** (`o`): y4 RK2 10.48 to 10.09, SIL3 7.55 to 5.57, still behind transposed transforms (9.66, 4.43). Slower for z2 y2 (10.25 against 9.79; 4.08 against 3.20).
+- SIL3 on z4: transfers are about 0.95 of 2.65 ms, in 93 permutes, 16 asynchronous collectives, 10 gathers and 6 reductions, all short. All-to-alls of RK2 on y4 are 71 but only about 0.4 ms.
