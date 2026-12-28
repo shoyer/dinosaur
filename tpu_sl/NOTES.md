@@ -473,3 +473,39 @@ Same setup. ms per step; `k` polar rows per pole shared.
 
 - From 4 to 8 chips RK2 gains 1.2 times, SIL3 nothing (on z4: 2.64 and 7.52). For y8 and k = 2 the slowest chip's kernel is 3.37 of 7.9 ms, copies 1.26, fusions 0.78, the rest mostly transfers.
 - After 24 h all splits are within 0.10 K (RK2) and 0.16 K (SIL3) rms of one chip.
+
+## ERA5 forecasts on coarser grids, filters and splines, 27-28 December [M, four dates]
+
+Dry adiabatic runs against a T254 SIL3 run. Wind error (m/s, rms) after 1 and 5 days, and ms per 30 min simulated on one v5e chip. "ngcm*n" is NeuralGCM's exponential filter with the attenuation divided by n in time.
+
+| scheme, grid, filter | day 1 | day 5 | ms |
+|---|---|---|---|
+| SIL3 TQ126 (384 x 192), ngcm*4 | 1.46 | 5.00 | 21 |
+| SIL3 TQ126, ngcm | 1.62 | 5.31 | |
+| SIL3 T106 (320 x 160), ngcm*4 | 1.80 | 5.67 | 13.4 |
+| SIL3 T84 (256 x 128), ngcm*4 | 2.25 | 6.55 | 4.2 |
+| RK2 TQ126, cubic, ngcm*4 | 2.01 | 6.46 | 24.3 |
+| RK2 TQ126, cubic, ngcm*16 | 1.97 | 6.40 | |
+| RK2 TL126 (256 x 128), cubic | 2.28 | 7.41 | 15.2 |
+| RK2 TL126, horizontal spline, ngcm*4 | 2.04 | 6.42 | 20.6 |
+| RK2 TL126, horizontal spline, ngcm*16 | 2.08 | 6.41 | |
+| RK2 TQ126, horizontal spline, ngcm*16 | 1.93 | 6.05 | 32.5 |
+| splines in all three directions | | 7.28 | |
+
+- 60 days of Held-Suarez with horizontal splines and the limiter are stable without pile-up on both grids, for all filters including none. Splines in the vertical too pile up noise, and moisture without the limiter grew without bound.
+- Decision: keep cubic Lagrange interpolation.
+
+## Fewer Legendre transforms per scalar, 28 December [M finb, fina; JAX 0.12.2, `tensorfloat32`, 3 tracers, 32 levels]
+
+ms per SIL3 step, before -> after, two runs each agree to 1.5 %:
+
+| grid, v5e | forward | gradient |
+|---|---|---|
+| T126, 384 x 192 | 6.13 -> 5.62 | 18.28 -> 17.70 |
+| T126, full precision | 8.20 -> 7.62 | 21.52 -> 20.79 |
+| T62, 192 x 96 | 1.352 -> 1.226 | 3.67 -> 3.54 |
+| T62, full precision | 1.737 -> 1.595 | 4.34 -> 4.16 |
+
+On 1 / 2 / 4 chips (split by level), after: 5.59 / 3.55 / 2.61 forward, 17.7 / 10.9 / 7.4 gradient. Before: 5.84 / 3.60 / 2.68 and 18.2 / 10.8 / 7.6.
+
+Difference of the explicit tendencies, new against old formula, relative rms: 3e-16 in float64, 1.5e-7 in float32, where both are 2e-6 from float64.
