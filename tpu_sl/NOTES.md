@@ -537,6 +537,26 @@ T126 on 384 x 192, ms per 30 min (one RK2 step or five SIL3 steps, scan over 8 s
 
 Full precision instead of `tensorfloat32`: RK2 40.1 / 95.0, SIL3 43.9 / 106.8.
 
+These A100 numbers are out of date: JAX 0.12.2 transposed everything the stencil loop read. See the next section.
+
+## GPU: layouts, H100 and A100, 28 December [M, Modal, JAX 0.12.2 unless noted]
+
+One 30 min RK2 step, T126 on 384 x 192, 32 levels, ms forward / with gradient:
+
+| | H100 | A100 |
+|---|---|---|
+| `main` | 21.2 / 110.6 | 45.7 / 235.9 |
+| `main`, JAX 0.11.1 | 9.9 / 56.9 | 18.8 / 115.9 |
+| PR 165 | 7.1 / 28.2 | 12.9 / 55.3 |
+
+ERA5, `tensorfloat32`, PRs 161, 163, 164, 165 merged, ms per 30 min: H100 RK2 6.5 / 27.1, SIL3 24.3 / 56.7; A100 12.1 / 54.6 and 40.7 / 100.3. 64 levels: H100 13.4 / 53.9 and 39.0 / 108.1; A100 24.3 / 110.8 and 70.9 / 215.1.
+
+- Compute stencils from flat queries: otherwise XLA:GPU transposes every index and weight, and in JAX 0.12 also all that the loop reads.
+- Reverse mode: checkpoint the body of the scan over levels, or the indices of all levels are stored. Compute the products of weights once, outside: inside, the scatter recomputes them for each channel.
+- Of the gradient step on an H100, about a third is `scatter-add` (float atomics). The interpolation costs 1.7 ms forward and about 15 with gradient; the rest of the step 6 and 15.
+- A Warp prototype of a GPU kernel took 6.1 / 31.4 (H100): no CUDA kernel needed.
+- XLA:GPU rounds products that are no matrix products to bfloat16 with the bfloat16 algorithms (issue 147), also `x * d_sigma` written as an einsum. Fixed in PR 161.
+
 ## Batching, dropped
 
 `sequential` and the checkpoint policy only help with several members per device. For one member on a v5e: 17.4 ms with gradient, 18.5 with the policy, and no less memory (1088 MiB per step). Training uses one member per device, so there is no PR.
