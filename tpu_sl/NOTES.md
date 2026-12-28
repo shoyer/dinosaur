@@ -455,3 +455,21 @@ Same setup as above. ms per step.
 - **Fewer gathers** (`w`; a last level boundary travels on its own): z4 RK2 9.78 to 9.60, SIL3 2.685 to 2.644.
 - **One-shot collectives instead of rings** (`o`): y4 RK2 10.48 to 10.09, SIL3 7.55 to 5.57, still behind transposed transforms (9.66, 4.43). Slower for z2 y2 (10.25 against 9.79; 4.08 against 3.20).
 - SIL3 on z4: transfers are about 0.95 of 2.65 ms, in 93 permutes, 16 asynchronous collectives, 10 gathers and 6 reductions, all short. All-to-alls of RK2 on y4 are 71 but only about 0.4 ms.
+
+## Eight v5e chips from ERA5, 28 December [M eigf, JAX 0.12.2]
+
+Same setup. ms per step; `k` polar rows per pole shared.
+
+| split | RK2 forward | RK2 gradient | SIL3 forward | SIL3 gradient |
+|---|---|---|---|---|
+| 1 chip | 25.3 | 68.8 | 5.87 | 18.2 |
+| y4, transposed, k = 2 | 9.85 | 25.7 | | |
+| y8, transposed, k = 0 | 8.33 | | 5.48 | 10.4 |
+| y8, k = 1 | 8.20 | 21.7 | | |
+| y8, k = 2 | 7.99 | 20.7 | | |
+| y8, k = 3 | 8.12 | | | |
+| z2 y4 (lat), k = 2 | 8.57 | 22.8 | 5.27 (transposed) | |
+| z4 y2 (lat), k = 2 | 8.55 | 22.9 | 3.44 | 7.68 |
+
+- From 4 to 8 chips RK2 gains 1.2 times, SIL3 nothing (on z4: 2.64 and 7.52). For y8 and k = 2 the slowest chip's kernel is 3.37 of 7.9 ms, copies 1.26, fusions 0.78, the rest mostly transfers.
+- After 24 h all splits are within 0.10 K (RK2) and 0.16 K (SIL3) rms of one chip.
