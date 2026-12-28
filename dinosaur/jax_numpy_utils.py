@@ -200,55 +200,86 @@ def _split_in_two(x: jax.Array | np.ndarray, axis: int):
   return xp.stack([xp.where(first, x, zero), xp.where(first, zero, x)])
 
 
+def _two_operand_einsum(terms, output, operands, precision, **kwargs):
+  """Implementation of `_einsum` on GPU for one or two operands."""
+  einsum = functools.partial(jnp.einsum, precision=precision, **kwargs)
+  spec = ','.join(terms) + '->' + output
+  if len(operands) == 1:
+    return einsum(spec, *operands)
+  sizes = {}
+  for term, x in zip(terms, operands):
+    for k, size in zip(term, np.shape(x)):
+      sizes[k] = max(size, sizes.get(k, 1))
+  summed = [k for k in terms[0] if k in terms[1] and k not in output]
+  if not summed:
+    kwargs['precision'] = lax.Precision.HIGHEST
+    return jnp.einsum(spec, *operands, **kwargs)
+
+  summed = max(summed, key=lambda k: sizes[k])
+  for i, (term, x) in enumerate(zip(terms, operands)):
+    xp = np if isinstance(x, np.ndarray) else jnp
+    if sizes[summed] == 1:
+      operands[i] = xp.pad(x, [(0, int(k == summed)) for k in term])
+    elif x.shape[term.index(summed)] == 1:
+      operands[i] = xp.repeat(x, sizes[summed], axis=term.index(summed))
+
+  extra = ''
+  new_terms = list(terms)
+  for i, (term, other) in enumerate(zip(terms, terms[::-1])):
+    if all(sizes[k] == 1 for k in term if k in output and k not in other):
+      extra += opt_einsum.get_symbol(1000 + i)
+      new_terms[i] = extra[-1] + term
+      operands[i] = _split_in_two(operands[i], term.index(summed))
+  result = einsum(','.join(new_terms) + f'->{extra}{output}', *operands)
+  return result.sum(axis=tuple(range(len(extra))))
+
+
 def _einsum(*args, precision: jax.lax.PrecisionLike, **kwargs) -> jax.Array:
-  """jnp.einsum with a resolved precision, also for matrix-vector products.
+  """jnp.einsum with a resolved precision, also if it is no matrix product.
 
   XLA:GPU turns products in which one side has nothing but summed and shared
   dimensions into multiplications, and rounds each of them to bfloat16 if the
   precision is a bfloat16 algorithm. Relative errors are then about 2e-3 on
-  Hopper and newer GPUs. On Ampere, this is limited to sums over one element,
-  and up to JAX 0.11.1 also to constant matrices. See
+  Hopper and newer GPUs, and in some cases also on Ampere. See
   https://github.com/neuralgcm/dinosaur/issues/147.
 
   Such products are written as matrix products here, by summing the two halves
-  of a summed dimension separately, with the same algorithm.
+  of a summed dimension separately, with the same algorithm. Products without
+  any summed dimension are plain multiplications.
 
   TODO(shoyer): remove once all supported versions of JAX include
   https://github.com/openxla/xla/pull/52822.
   """
-  einsum = functools.partial(jnp.einsum, precision=precision, **kwargs)
   if not (
       isinstance(precision, lax.DotAlgorithmPreset)
       and precision.name.startswith('BF16')
       and jax.default_backend() == 'gpu'
   ):
-    return einsum(*args)
+    return jnp.einsum(*args, precision=precision, **kwargs)
   inputs, output, operands = opt_einsum.parser.parse_einsum_input(args)
-  if len(operands) != 2:
-    return einsum(*args)
   terms = inputs.split(',')
   operands = list(operands)
-  sizes = {k: n for t, x in zip(terms, operands) for k, n in zip(t, x.shape)}
-  summed = [k for k in terms[0] if k in terms[1] and k not in output]
-  if not summed:
-    return einsum(*args)
-
-  summed = max(summed, key=lambda k: sizes[k])
-  if sizes[summed] == 1:
-    for i, (term, x) in enumerate(zip(terms, operands)):
-      padding = [(0, int(k == summed)) for k in term]
-      xp = np if isinstance(x, np.ndarray) else jnp
-      operands[i] = xp.pad(x, padding)
-
-  extra = ''
-  old_terms = tuple(terms)
-  for i, (term, other) in enumerate(zip(old_terms, old_terms[::-1])):
-    if all(sizes[k] == 1 for k in term if k in output and k not in other):
-      extra += opt_einsum.get_symbol(1000 + i)
-      terms[i] = extra[-1] + term
-      operands[i] = _split_in_two(operands[i], term.index(summed))
-  result = einsum(f'{terms[0]},{terms[1]}->{extra}{output}', *operands)
-  return result.sum(axis=tuple(range(len(extra))))
+  if len(operands) > 2:
+    shapes = [x.shape for x in operands]
+    path, _ = opt_einsum.contract_path(
+        f'{inputs}->{output}', *shapes, shapes=True
+    )
+    for pair in path:
+      pair = sorted(pair, reverse=True)
+      pair_terms = [terms.pop(i) for i in pair]
+      pair_operands = [operands.pop(i) for i in pair]
+      kept = set(output).union(*terms)
+      result = ''.join(sorted(set().union(*pair_terms) & kept))
+      if not terms:
+        result = output
+      terms.append(result)
+      operands.append(
+          _two_operand_einsum(
+              pair_terms, result, pair_operands, precision, **kwargs
+          )
+      )
+    return operands[0]
+  return _two_operand_einsum(terms, output, operands, precision, **kwargs)
 
 
 def precise_einsum(*args, precision: jax.lax.PrecisionLike = None, **kwargs):
@@ -262,12 +293,15 @@ def precise_dot(a: jax.Array, b: jax.Array) -> jax.Array:
 
   Matrix-vector shaped products don't use tensor cores directly, but under
   `vmap` they batch into matrix-matrix products, so they get the same
-  precision treatment as einsums (verified supported by XLA:GPU for
-  matvec/GEMV shapes).
+  precision treatment as einsums.
   """
-  if a.ndim and b.ndim == 1:
-    return precise_einsum('...i,i->...', a, b)
-  return jnp.dot(a, b, precision=resolve_dot_precision(None, a, b))
+  if not a.ndim or not b.ndim:
+    return a * b
+  a_axes = list(range(a.ndim))
+  b_axes = list(range(a.ndim, a.ndim + b.ndim))
+  b_axes[max(b.ndim - 2, 0)] = a_axes[-1]
+  out_axes = [k for k in a_axes + b_axes if k != a_axes[-1]]
+  return precise_einsum(a, a_axes, b, b_axes, out_axes)
 
 
 @jax.named_call

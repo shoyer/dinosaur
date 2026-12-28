@@ -69,6 +69,37 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
 
 
 class EinsumTest(parameterized.TestCase):
+  """XLA:GPU is only accurate with bfloat16 algorithms in matrix products."""
+
+  def setUp(self):
+    super().setUp()
+    for target, name, value in [
+        (jax, 'default_backend', 'gpu'),
+        (jax_numpy_utils, '_gpu_supports_bf16_dot_algorithms', True),
+    ]:
+      patch = mock.patch.object(target, name, return_value=value)
+      patch.start()
+      self.addCleanup(patch.stop)
+
+  def check_dots(self, f, *arrays, expected_dots):
+    """Checks that all bfloat16 dots of `f` are matrix products."""
+    count = 0
+    for eqn in jax.make_jaxpr(f)(*arrays).eqns:
+      if eqn.primitive.name != 'dot_general':
+        continue
+      if eqn.params['precision'] != jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
+        self.assertEmpty(sum(eqn.params['dimension_numbers'][0], ()))
+        continue
+      count += 1
+      contracting_dims, batch_dims = eqn.params['dimension_numbers']
+      for operand, contracting, batch in zip(
+          eqn.invars, contracting_dims, batch_dims, strict=True
+      ):
+        shape = operand.aval.shape
+        free = set(range(len(shape))) - {*contracting, *batch}
+        self.assertGreater(np.prod([shape[i] for i in contracting]), 1)
+        self.assertGreater(np.prod([shape[i] for i in free]), 1)
+    self.assertEqual(count, expected_dots)
 
   @parameterized.parameters(
       ('mjl,...ml->...mj', (3, 4, 5), (1, 3, 5)),
@@ -81,39 +112,60 @@ class EinsumTest(parameterized.TestCase):
       ('y,...xy->...', (5,), (3, 4, 5)),
       ('y,...xy->...', (5,), (4, 5)),
       ('ab,b->a', (3, 5), (5,)),
+      ('ab,b->a', (3, 5), (1,)),
+      ('ab,cd,...bd->...ac', (3, 4), (2, 5), (4, 5), 2),
+      ('ia,ib,...ab->...i', (3, 4), (3, 5), (2, 4, 5), 2),
+      ('hml,h->hml', (3, 4, 5), (3,), 0),
+      ('a,b->ab', (3,), (4,), 0),
+      (',b->b', (), (4,), 0),
+      ('hml->ml', (3, 4, 5), 0),
   )
-  def test_no_matrix_vector_products_on_gpu(self, subscripts, *shapes):
-    # XLA:GPU computes matrix-vector products with bfloat16 algorithms
-    # inaccurately.
+  def test_precise_einsum(self, subscripts, *shapes):
+    expected_dots = 1
+    if isinstance(shapes[-1], int):
+      *shapes, expected_dots = shapes
     rng = np.random.default_rng(0)
-    arrays = [rng.normal(size=shape).astype(np.float32) for shape in shapes]
+    arrays = [np.float32(rng.normal(size=shape)) for shape in shapes]
+    f = lambda *xs: jax_numpy_utils.precise_einsum(subscripts, *xs)
+    self.check_dots(f, *arrays, expected_dots=expected_dots)
     expected = np.einsum(subscripts, *arrays)
+    np.testing.assert_allclose(f(*arrays), expected, rtol=1e-5, atol=1e-6)
 
-    def f(*arrays):
-      return jax_numpy_utils.precise_einsum(subscripts, *arrays)
-
-    with mock.patch.object(jax, 'default_backend', return_value='gpu'):
-      with mock.patch.object(
-          jax_numpy_utils,
-          '_gpu_supports_bf16_dot_algorithms',
-          return_value=True,
-      ):
-        jaxpr = jax.make_jaxpr(f)(*arrays)
-        actual = f(*arrays)
-    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
-
-    (dot,) = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
-    self.assertEqual(
-        dot.params['precision'], jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6
+  def test_interleaved_einsum(self):
+    x, d = np.ones((3, 4, 5), np.float32), np.arange(4, dtype=np.float32)
+    f = lambda x, d: jax_numpy_utils.precise_einsum(
+        x, [0, 1, 2], d, [1], [0, 1, 2]
     )
-    contracting_dims, batch_dims = dot.params['dimension_numbers']
-    for operand, contracting, batch in zip(
-        dot.invars, contracting_dims, batch_dims, strict=True
-    ):
-      shape = operand.aval.shape
-      free = set(range(len(shape))) - {*contracting, *batch}
-      self.assertGreater(np.prod([shape[i] for i in contracting]), 1)
-      self.assertGreater(np.prod([shape[i] for i in free]), 1)
+    self.check_dots(f, x, d, expected_dots=0)
+    np.testing.assert_allclose(f(x, d), x * d[:, np.newaxis])
+
+  def test_python_scalar(self):
+    x = jnp.arange(4.0)
+    actual = jax_numpy_utils.precise_einsum(',b->b', 2.0, x)
+    np.testing.assert_allclose(actual, 2 * x)
+
+  @parameterized.parameters(
+      ((3, 5), (5,)),
+      ((5,), (5,)),
+      ((5,), (5, 3)),
+      ((1, 5), (5, 3)),
+      ((3, 4, 5), (2, 5, 3)),
+      ((), (3,)),
+  )
+  def test_precise_dot(self, a_shape, b_shape):
+    rng = np.random.default_rng(0)
+    a = jnp.asarray(rng.normal(size=a_shape), jnp.float32)
+    b = jnp.asarray(rng.normal(size=b_shape), jnp.float32)
+    f = jax_numpy_utils.precise_dot
+    self.check_dots(f, a, b, expected_dots=int(bool(a_shape)))
+    np.testing.assert_allclose(f(a, b), np.dot(a, b), rtol=1e-5, atol=1e-6)
+
+  def test_gradient(self):
+    p = np.random.default_rng(0).normal(size=(3, 4, 5)).astype(np.float32)
+    x = jnp.ones((3, 5), jnp.float32)
+    f = lambda x: jax_numpy_utils.precise_einsum('mjl,ml->mj', p, x).sum()
+    self.check_dots(jax.grad(f), x, expected_dots=2)
+    np.testing.assert_allclose(jax.grad(f)(x), p.sum(axis=1), rtol=1e-5)
 
 
 class AccurateLogTest(absltest.TestCase):
